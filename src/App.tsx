@@ -41,10 +41,14 @@ import {
   X,
   Sigma,
   BookOpen,
+  ScrollText,
   Accessibility,
   Image as ImageIcon,
   HelpCircle,
-  AlertTriangle
+  AlertTriangle,
+  Layers,
+  Sliders,
+  Columns
 } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -71,14 +75,100 @@ function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+const GEMINI_MODEL = "gemini-3.7-flash";
+const GEMINI_FAST_VISION_MODEL = "gemini-2.5-flash";
+const GEMINI_FALLBACK_MODEL = "gemini-2.5-pro";
+const GEMINI_TERTIARY_MODEL = "gemini-2.5-flash";
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const formatErrorMessage = (err: any, defaultMsg: string): string => {
+  const errStr = String(err?.message || err?.status || err || '');
+  if (errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || err?.status === 429) {
+    return 'Gemini API Rate Limit / Quota reached (429). The system tried automatic retries with exponential backoff and fallback models. Please wait a moment before retrying.';
+  }
+  if (errStr.includes('503') || errStr.includes('Overloaded')) {
+    return 'Gemini API is temporarily overloaded (503). Please wait a moment and try again.';
+  }
+  return defaultMsg;
+};
+
+const generateContentWithRetry = async (
+  ai: GoogleGenAI,
+  params: any,
+  maxRetries = 4,
+  initialDelayMs = 2000
+): Promise<any> => {
+  let attempt = 0;
+  let lastError: any = null;
+  let currentModel = params.model || GEMINI_MODEL;
+
+  const modelChain = [GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_TERTIARY_MODEL];
+
+  while (attempt < maxRetries) {
+    try {
+      const response = await ai.models.generateContent({
+        ...params,
+        model: currentModel
+      });
+      return response;
+    } catch (err: any) {
+      lastError = err;
+      attempt++;
+      
+      const errStr = String(err?.message || err?.status || err || '');
+      const isRateLimit = errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || err?.status === 429;
+      const isTransient = isRateLimit || errStr.includes('503') || errStr.includes('500') || errStr.includes('Overloaded') || errStr.includes('UNAVAILABLE');
+
+      if (!isTransient || attempt >= maxRetries) {
+        // Try next fallback model in the chain
+        const currentIdx = modelChain.indexOf(currentModel);
+        if (currentIdx !== -1 && currentIdx < modelChain.length - 1) {
+          const nextModel = modelChain[currentIdx + 1];
+          try {
+            console.warn(`[Gemini API] Switching to fallback model ${nextModel}...`);
+            currentModel = nextModel;
+            const fallbackResponse = await ai.models.generateContent({
+              ...params,
+              model: nextModel
+            });
+            return fallbackResponse;
+          } catch (fallbackErr) {
+            console.error(`[Gemini API] Fallback model ${nextModel} failed:`, fallbackErr);
+            // If tertiary exists, try it
+            if (currentIdx + 1 < modelChain.length - 1) {
+              const lastResortModel = modelChain[modelChain.length - 1];
+              try {
+                const finalResponse = await ai.models.generateContent({
+                  ...params,
+                  model: lastResortModel
+                });
+                return finalResponse;
+              } catch (finalErr) {
+                console.error(`[Gemini API] Last resort model ${lastResortModel} failed:`, finalErr);
+              }
+            }
+          }
+        }
+        throw err;
+      }
+
+      // Exponential backoff with jitter
+      const backoffTime = initialDelayMs * Math.pow(2, attempt - 1) + Math.random() * 800;
+      console.warn(`[Gemini API] Transient issue on ${currentModel} (attempt ${attempt}/${maxRetries}). Retrying in ${Math.round(backoffTime)}ms...`, err);
+      await delay(backoffTime);
+    }
+  }
+
+  throw lastError;
+};
+
 interface StylingOptions {
   primaryColor: string;
   fontFamily: string;
   contentMaxWidth: string;
   lineHeight: string;
   fontSize: string;
-  sidebarBg: string;
-  sidebarText: string;
 }
 
 interface AccessibilityIssue {
@@ -147,15 +237,15 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
           <section className="space-y-6">
             <h3 className="text-3xl font-bold text-white tracking-tight">Welcome to InkAccess v2.5.0</h3>
             <p className="text-stone-400 text-lg leading-relaxed">
-              InkAccess is a specialized tool designed for students and educators to transform handwritten lecture notes into semantic, WCAG 2.2 Level AA compliant HTML documents. It uses advanced AI to recognize handwriting, complex mathematical formulas (MathJax), and diagrams.
+              InkAccess is a specialized tool designed for students and educators to transform handwritten lecture notes into semantic, WCAG 2.2 Level AA compliant HTML documents. It uses advanced high-precision AI to recognize handwriting, complex mathematical formulas (MathJax), and diagrams without messy boxes.
             </p>
-            <div className="p-4 bg-red-500/10 border border-red-500/20 rounded-2xl">
-              <p className="text-red-400 text-sm font-bold flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4" />
-                Important Note on Accuracy
+            <div className="p-4 bg-indigo-500/10 border border-indigo-500/20 rounded-2xl">
+              <p className="text-indigo-400 text-sm font-bold flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4" />
+                High-Accuracy Engine & Clean Unboxed Template
               </p>
-              <p className="text-red-400/80 text-xs mt-1">
-                The "Default" mode is optimized for extreme speed and uses a lighter AI model. While fast, it has the **highest chance of making mistakes** in transcription or diagram placement. For critical academic work, always choose a **Customize** option for significantly higher accuracy.
+              <p className="text-indigo-300/80 text-xs mt-1">
+                The transcription engine enforces consistent <code>&lt;h4&gt;</code> topic structures throughout all pages, ensuring natural text flow without cluttered colored boxes or card containers.
               </p>
             </div>
           </section>
@@ -202,28 +292,12 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
 
           {/* Detailed Mode Breakdown */}
           <section className="space-y-12">
-            <h3 className="text-2xl font-bold text-white">Detailed Mode Breakdown</h3>
+            <h3 className="text-2xl font-bold text-white">Conversion Modes & Formats</h3>
             
             <div className="grid grid-cols-1 gap-12">
-              <div className="space-y-4">
-                <div className="flex items-center gap-3">
-                  <span className="px-3 py-1 bg-emerald-500/10 text-emerald-500 text-[10px] font-black uppercase tracking-widest rounded-full border border-emerald-500/20">Default</span>
-                  <h4 className="text-xl font-bold text-white">Speed-First Conversion</h4>
-                </div>
-                <p className="text-stone-400 text-sm leading-relaxed">
-                  Optimized for quick previews. It uses the <code className="text-emerald-400 bg-emerald-400/10 px-1.5 py-0.5 rounded">gemini-3.1-flash-lite</code> model with low reasoning levels. 
-                  <br /><br />
-                  <strong className="text-red-400">Trade-off:</strong> This mode skips deep accessibility audits and uses aggressive image compression. It is prone to "hallucinations" in complex handwriting or dense diagrams.
-                </p>
-              </div>
-
               <div className="space-y-6">
-                <div className="flex items-center gap-3">
-                  <span className="px-3 py-1 bg-indigo-500/10 text-indigo-500 text-[10px] font-black uppercase tracking-widest rounded-full border border-indigo-500/20">Customize</span>
-                  <h4 className="text-xl font-bold text-white">Accuracy-First Options</h4>
-                </div>
                 <p className="text-stone-400 text-sm leading-relaxed">
-                  Uses the full <code className="text-indigo-400 bg-indigo-400/10 px-1.5 py-0.5 rounded">gemini-3-flash</code> model with high reasoning. This is the recommended way for final submissions or study materials.
+                  InkAccess uses advanced AI multimodal reasoning with full WCAG 2.2 Level AA accessibility auditing to transcribe handwritten notes, mathematical expressions, and visual diagrams with highest fidelity.
                 </p>
                 
                 <div className="space-y-8 mt-6">
@@ -417,24 +491,6 @@ const StylingPanel = ({
             <span className="text-xs font-mono text-stone-400 w-8">{options.lineHeight}</span>
           </div>
         </div>
-
-        <div className="space-y-3">
-          <label className="text-[10px] font-black uppercase tracking-widest text-stone-500">Sidebar Background</label>
-          <div className="flex items-center gap-3">
-            <input 
-              type="color" 
-              value={options.sidebarBg}
-              onChange={(e) => onUpdate({ sidebarBg: e.target.value })}
-              className="w-10 h-10 rounded-lg bg-transparent border-none cursor-pointer"
-            />
-            <input 
-              type="text" 
-              value={options.sidebarBg}
-              onChange={(e) => onUpdate({ sidebarBg: e.target.value })}
-              className="flex-1 bg-black/40 border border-white/10 rounded-xl px-4 py-2 text-xs font-mono focus:outline-none focus:border-indigo-500/50"
-            />
-          </div>
-        </div>
       </div>
     </div>
   );
@@ -444,22 +500,67 @@ const FullDocumentPreview = ({
   results, 
   stylingOptions, 
   conversionMode,
-  onClose
+  noteLayoutFormat: initialLayout = 'continuous',
+  onClose 
 }: { 
   results: PageResult[]; 
   stylingOptions: StylingOptions;
   conversionMode: string;
+  noteLayoutFormat?: 'continuous' | 'paginated';
   onClose: () => void;
 }) => {
   const previewRef = useRef<HTMLDivElement>(null);
+  const [layoutMode, setLayoutMode] = useState<'continuous' | 'paginated'>(initialLayout);
 
   useEffect(() => {
-    // @ts-ignore
-    if (window.MathJax && window.MathJax.typesetPromise && previewRef.current) {
-      // @ts-ignore
-      window.MathJax.typesetPromise([previewRef.current]);
+    if (!window.MathJax) {
+      const script = document.createElement('script');
+      script.src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js";
+      script.async = true;
+      script.id = "mathjax-script";
+      window.MathJax = {
+        tex: {
+          inlineMath: [['\\(', '\\)']],
+          displayMath: [['\\[', '\\]']]
+        },
+        options: {
+          enableAssistiveMml: true
+        }
+      };
+      document.head.appendChild(script);
     }
-  }, [results]);
+
+    // @ts-ignore
+    if (window.MathJax && window.MathJax.typesetPromise) {
+      setTimeout(() => {
+        // @ts-ignore
+        window.MathJax.typesetPromise().catch((err) => console.error('MathJax error:', err));
+      }, 100);
+    }
+  }, [results, layoutMode]);
+
+  // Construct continuous html content
+  const processedPages = results.map(res => {
+    let pageHtml = res.htmlContent;
+    if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
+      res.diagrams.forEach(diag => {
+        const escapedAlt = diag.alt.replace(/"/g, '&quot;');
+        const imgHtml = `
+          <div class="inline-diagram-container" style="width: ${diag.width}%; margin: 30px auto;">
+            <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
+            ${diag.alt ? `
+            <div class="visual-desc">
+              <strong>Visual Description:</strong>
+              <span>${diag.alt}</span>
+            </div>` : ''}
+          </div>
+        `;
+        const placeholderRegex = new RegExp('<diagram-placeholder[^>]*id="' + diag.id + '"[^>]*>(?:.*?' + '<' + '/diagram-placeholder>)?', 'g');
+        pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
+      });
+    }
+    return pageHtml;
+  });
 
   return (
     <div className="fixed inset-0 z-[100] bg-stone-900/95 backdrop-blur-xl flex flex-col">
@@ -470,15 +571,43 @@ const FullDocumentPreview = ({
           </div>
           <div>
             <h2 className="text-lg font-bold text-white">Full Document Preview</h2>
-            <p className="text-xs text-stone-500">Viewing all {results.length} pages sequentially</p>
+            <p className="text-xs text-stone-500">
+              {layoutMode === 'continuous' ? 'Continuous document view' : `Viewing all ${results.length} pages paginated`}
+            </p>
           </div>
         </div>
-        <button 
-          onClick={onClose}
-          className="p-3 hover:bg-white/10 rounded-full transition-colors text-stone-400 hover:text-white"
-        >
-          <X className="w-6 h-6" />
-        </button>
+
+        <div className="flex items-center gap-4">
+          <div className="flex bg-white/10 p-1 rounded-2xl border border-white/10">
+            <button
+              onClick={() => setLayoutMode('continuous')}
+              className={cn(
+                "flex items-center gap-2 px-4 py-1.5 rounded-xl text-xs font-bold uppercase tracking-widest transition-all",
+                layoutMode === 'continuous' ? "bg-emerald-400 text-black shadow-md" : "text-stone-300 hover:text-white"
+              )}
+            >
+              <ScrollText className="w-3.5 h-3.5" />
+              Continuous
+            </button>
+            <button
+              onClick={() => setLayoutMode('paginated')}
+              className={cn(
+                "flex items-center gap-2 px-4 py-1.5 rounded-xl text-xs font-bold uppercase tracking-widest transition-all",
+                layoutMode === 'paginated' ? "bg-white text-black shadow-md" : "text-stone-300 hover:text-white"
+              )}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              Paginated
+            </button>
+          </div>
+
+          <button 
+            onClick={onClose}
+            className="p-3 hover:bg-white/10 rounded-full transition-colors text-stone-400 hover:text-white"
+          >
+            <X className="w-6 h-6" />
+          </button>
+        </div>
       </div>
       
       <div className="flex-1 overflow-y-auto p-12 bg-stone-100" ref={previewRef}>
@@ -514,41 +643,27 @@ const FullDocumentPreview = ({
               color: #94a3b8;
             }
           `}</style>
-          
-          {results.map((res, idx) => {
-            let pageHtml = res.htmlContent;
-            
-            // Replace placeholders for preview
-            if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
-              res.diagrams.forEach(diag => {
-                const escapedAlt = diag.alt.replace(/"/g, '&quot;');
-                const imgHtml = `
-                  <div class="inline-diagram-container" style="width: ${diag.width}%; margin: 30px auto;">
-                    <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-                    ${diag.alt ? `
-                    <div class="visual-desc">
-                      <strong>Visual Description:</strong>
-                      <span>${diag.alt}</span>
-                    </div>` : ''}
-                  </div>
-                `;
-                const placeholderRegex = new RegExp(`<diagram-placeholder[^>]*id="${diag.id}"[^>]*>(?:.*?<\/diagram-placeholder>)?`, 'g');
-                pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
-              });
-            }
 
-            return (
+          {layoutMode === 'continuous' ? (
+            <div className="bg-white p-12 rounded-2xl shadow-xl border border-stone-200">
+              <div 
+                className="page-content continuous-flow prose prose-stone max-w-none space-y-6"
+                dangerouslySetInnerHTML={{ __html: processedPages.join('') }} 
+              />
+            </div>
+          ) : (
+            results.map((res, idx) => (
               <div key={res.pageNumber} className="relative">
                 <div className="bg-white p-12 rounded-2xl shadow-xl border border-stone-200">
                   <div className="mb-8 pb-4 border-b border-stone-100 flex justify-between items-center">
                     <span className="text-xs font-black uppercase tracking-widest text-stone-400">Page {res.pageNumber}</span>
                   </div>
-                  <div className="page-content" dangerouslySetInnerHTML={{ __html: pageHtml }} />
+                  <div className="page-content" dangerouslySetInnerHTML={{ __html: processedPages[idx] }} />
                 </div>
                 {idx < results.length - 1 && <hr className="page-separator" />}
               </div>
-            );
-          })}
+            ))
+          )}
         </div>
       </div>
     </div>
@@ -675,6 +790,27 @@ const ManualDiagramSelector = ({
 
     draw();
   }, [pageImage, selections, isDrawing, currentPoints, tool, selectedId]);
+
+  const [isAutoDetecting, setIsAutoDetecting] = useState(false);
+
+  const handleAutoDetectDiagrams = async () => {
+    if (isAutoDetecting) return;
+    setIsAutoDetecting(true);
+    
+    try {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      
+      const compressed = await compressImage(canvas.toDataURL('image/jpeg', 0.8), 1200, 0.70);
+      const imageBase64 = compressed.split(',')[1];
+      const newSelections = await autoDetectDiagrams(imageBase64);
+      onUpdate([...selections, ...newSelections]);
+    } catch (err) {
+      console.error('Auto-detect error:', err);
+    } finally {
+      setIsAutoDetecting(false);
+    }
+  };
 
   const handleMouseDown = (e: React.MouseEvent) => {
     const canvas = canvasRef.current;
@@ -884,6 +1020,20 @@ const ManualDiagramSelector = ({
           >
             <Trash2 className="w-5 h-5" />
           </button>
+
+          <div className="w-px h-6 bg-white/10 mx-2" />
+
+          <button 
+            onClick={handleAutoDetectDiagrams}
+            disabled={isAutoDetecting}
+            className={cn(
+              "px-3 py-1.5 rounded-lg transition-all flex items-center gap-2 text-[10px] font-black uppercase tracking-widest",
+              isAutoDetecting ? "bg-indigo-500/20 text-indigo-400" : "bg-indigo-500 text-white hover:bg-indigo-600 shadow-lg shadow-indigo-500/20"
+            )}
+          >
+            {isAutoDetecting ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Wand2 className="w-3 h-3" />}
+            {isAutoDetecting ? "Detecting..." : "AI Auto-Detect"}
+          </button>
         </div>
         <div className="text-[10px] font-bold uppercase tracking-widest text-stone-500 flex items-center gap-4">
           <span className="text-emerald-500/60">Click to select • Drag to move/resize</span>
@@ -964,6 +1114,12 @@ const DiagramEditor = ({
   const [isDrawing, setIsDrawing] = useState(false);
   const [brushSize, setBrushSize] = useState(20);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
+  const [isRefining, setIsRefining] = useState(false);
+  
+  // Image filters
+  const [contrast, setContrast] = useState(100);
+  const [brightness, setBrightness] = useState(100);
+  const [isInverted, setIsInverted] = useState(false);
   
   // History management
   const [history, setHistory] = useState<string[]>([diagram.editedBase64]);
@@ -980,10 +1136,14 @@ const DiagramEditor = ({
       canvas.width = img.width;
       canvas.height = img.height;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      
+      // Apply filters
+      ctx.filter = `contrast(${contrast}%) brightness(${brightness}%) ${isInverted ? 'invert(100%)' : ''}`;
       ctx.drawImage(img, 0, 0);
+      ctx.filter = 'none'; // Reset for drawing
     };
     img.src = history[historyIndex];
-  }, [historyIndex, history]);
+  }, [historyIndex, history, contrast, brightness, isInverted]);
 
   const addToHistory = (newBase64: string) => {
     const newHistory = history.slice(0, historyIndex + 1);
@@ -991,6 +1151,55 @@ const DiagramEditor = ({
     setHistory(newHistory);
     setHistoryIndex(newHistory.length - 1);
     onUpdate({ editedBase64: newBase64 });
+  };
+
+  const refineWithAI = async () => {
+    if (isRefining) return;
+    setIsRefining(true);
+    
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
+      const imageBase64 = diagram.editedBase64.split(',')[1];
+      
+      const prompt = `
+        Analyze this cropped diagram from handwritten lecture notes.
+        
+        TASK:
+        1. Provide an extremely detailed, high-fidelity technical description for accessibility (alt text).
+        2. Identify all labels, axes, trends, and components.
+        3. If there is background noise, stray marks, or unrelated text, ignore them in your description.
+        4. If the diagram is a graph, identify the type, the variables on each axis, and the key data points.
+        
+        Return your response in JSON format:
+        {
+          "refinedAlt": "The detailed description here...",
+          "suggestedTitle": "A short descriptive title"
+        }
+      `;
+
+      const response = await generateContentWithRetry(ai, {
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: "image/png", data: imageBase64 } }
+            ]
+          }
+        ],
+        config: {
+          responseMimeType: "application/json"
+        }
+      });
+
+      const data = JSON.parse(response.text || '{}');
+      if (data.refinedAlt) {
+        onUpdate({ alt: data.refinedAlt });
+      }
+    } catch (err) {
+      console.error('AI Refinement error:', err);
+    } finally {
+      setIsRefining(false);
+    }
   };
 
   const undo = () => {
@@ -1023,6 +1232,16 @@ const DiagramEditor = ({
         addToHistory(canvas.toDataURL('image/png'));
       }
     }
+  };
+
+  const applyFilters = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    addToHistory(canvas.toDataURL('image/png'));
+    // Reset filters after applying to history to avoid double application
+    setContrast(100);
+    setBrightness(100);
+    setIsInverted(false);
   };
 
   const draw = (e: React.MouseEvent | React.TouchEvent) => {
@@ -1101,6 +1320,20 @@ const DiagramEditor = ({
             <Maximize2 className="w-4 h-4 text-stone-400" />
             <span className="text-[10px] font-bold text-stone-400 ml-2">{diagram.width}%</span>
           </div>
+
+          <div className="h-4 w-px bg-stone-300 mx-2" />
+
+          <button
+            onClick={refineWithAI}
+            disabled={isRefining}
+            className={cn(
+              "p-2 rounded-lg transition-all flex items-center gap-2 text-xs font-bold uppercase tracking-widest",
+              isRefining ? "bg-indigo-500/20 text-indigo-400" : "bg-indigo-500 text-white hover:bg-indigo-600 shadow-lg shadow-indigo-500/20"
+            )}
+          >
+            {isRefining ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+            {isRefining ? "Refining..." : "Refine with AI"}
+          </button>
         </div>
         
         <div className="flex items-center gap-2">
@@ -1152,7 +1385,53 @@ const DiagramEditor = ({
         </div>
       </div>
 
-      <div className="relative overflow-hidden rounded-xl border border-stone-200 bg-white cursor-none">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6 bg-stone-100 p-4 rounded-xl border border-stone-200">
+        <div className="space-y-2">
+          <label className="text-[10px] font-black uppercase tracking-widest text-stone-500 flex justify-between">
+            Contrast <span>{contrast}%</span>
+          </label>
+          <input 
+            type="range" min="50" max="200" value={contrast} 
+            onChange={(e) => setContrast(parseInt(e.target.value))}
+            className="w-full accent-emerald-500"
+          />
+        </div>
+        <div className="space-y-2">
+          <label className="text-[10px] font-black uppercase tracking-widest text-stone-500 flex justify-between">
+            Brightness <span>{brightness}%</span>
+          </label>
+          <input 
+            type="range" min="50" max="200" value={brightness} 
+            onChange={(e) => setBrightness(parseInt(e.target.value))}
+            className="w-full accent-emerald-500"
+          />
+        </div>
+        <div className="flex flex-col gap-2">
+          <button
+            onClick={() => setIsInverted(!isInverted)}
+            className={cn(
+              "w-full py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest transition-all border",
+              isInverted ? "bg-stone-800 text-white border-stone-700" : "bg-white text-stone-600 border-stone-200 hover:bg-stone-50"
+            )}
+          >
+            {isInverted ? "Inverted" : "Invert Colors"}
+          </button>
+          <button
+            onClick={applyFilters}
+            disabled={contrast === 100 && brightness === 100 && !isInverted}
+            className={cn(
+              "w-full py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest transition-all border",
+              contrast === 100 && brightness === 100 && !isInverted 
+                ? "bg-stone-200 text-stone-400 border-stone-200 cursor-not-allowed" 
+                : "bg-emerald-500 text-white border-emerald-600 hover:bg-emerald-600 shadow-sm"
+            )}
+          >
+            Apply Filters
+          </button>
+        </div>
+      </div>
+
+      <div className="relative overflow-hidden rounded-xl border border-stone-200 bg-white cursor-none mb-6">
         <canvas
           ref={canvasRef}
           onMouseDown={startDrawing}
@@ -1354,21 +1633,21 @@ const checkAccessibility = (html: string): AccessibilityIssue[] => {
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, 'text/html');
 
-  // Check heading hierarchy
+  // 1. Check heading hierarchy (WCAG 2.1 SC 1.3.1 Info and Relationships / SC 2.4.6 Headings and Labels)
   const headings = Array.from(doc.querySelectorAll('h1, h2, h3, h4, h5, h6'));
-  let lastLevel = 3; // Template starts at h3 for page sections, so page content should be h4+
+  let lastLevel = 3; // Section container is h3, so inner headings should start at h4
   headings.forEach((h) => {
     const level = parseInt(h.tagName[1]);
     if (level > lastLevel + 1) {
       issues.push({
         type: 'warning',
-        message: `Heading level skipped: ${h.tagName} follows a level ${lastLevel} context.`
+        message: `Heading level skipped: <${h.tagName.toLowerCase()}> follows a level ${lastLevel} context (WCAG 2.1 SC 1.3.1).`
       });
     }
     lastLevel = level;
   });
 
-  // Check for visual descriptions if diagrams are mentioned
+  // 2. Check for visual descriptions / alt text on diagrams (WCAG 2.1 SC 1.1.1 Non-text Content)
   const text = doc.body.textContent?.toLowerCase() || '';
   const hasDiagramKeywords = ['diagram', 'graph', 'chart', 'figure', 'illustration', 'sketch', 'drawing'].some(kw => text.includes(kw));
   const hasVisualDesc = doc.querySelector('.visual-desc') !== null;
@@ -1377,27 +1656,50 @@ const checkAccessibility = (html: string): AccessibilityIssue[] => {
   if (hasDiagramKeywords && !hasVisualDesc && !hasPlaceholders) {
     issues.push({
       type: 'warning',
-      message: 'Diagram keywords detected but no .visual-desc container or diagram placeholder found for accessibility.'
+      message: 'Diagram or figure mentioned in text without an accessible description or placeholder (WCAG 2.1 SC 1.1.1).'
     });
   }
 
-  // Check for alt text on any images in the content
+  // 3. Check for alt text on all image elements (WCAG 2.1 SC 1.1.1)
   const images = doc.querySelectorAll('img');
   images.forEach((img) => {
-    if (!img.alt) {
+    if (!img.getAttribute('alt')?.trim()) {
       issues.push({
         type: 'error',
-        message: 'Image found in content without alt text.'
+        message: 'Image found in content without descriptive alt text (WCAG 2.1 SC 1.1.1).'
       });
     }
   });
 
-  // Check for MathJax delimiters
+  // 4. Check diagram placeholders for missing alt text
+  const placeholders = doc.querySelectorAll('diagram-placeholder');
+  placeholders.forEach((pl) => {
+    if (!pl.getAttribute('alt')?.trim() && !pl.textContent?.trim()) {
+      issues.push({
+        type: 'error',
+        message: 'Diagram placeholder lacks an alt description (WCAG 2.1 SC 1.1.1).'
+      });
+    }
+  });
+
+  // 5. Check table accessibility (WCAG 2.1 SC 1.3.1 - Tables need headers)
+  const tables = doc.querySelectorAll('table');
+  tables.forEach((table) => {
+    const ths = table.querySelectorAll('th');
+    if (ths.length === 0) {
+      issues.push({
+        type: 'warning',
+        message: 'Table lacks <th> header cells. Use <th> with scope="col" for WCAG 2.1 compliance.'
+      });
+    }
+  });
+
+  // 6. Check for MathJax delimiters
   const hasMath = text.includes('\\(') || text.includes('\\[') || text.includes('$');
   if (hasMath && !text.includes('\\(') && !text.includes('\\[') && text.includes('$')) {
     issues.push({
       type: 'error',
-      message: 'Single dollar sign ($) detected for math. Use \\( and \\[ for better accessibility.'
+      message: 'Single dollar sign ($) detected for math. Use \\( and \\[ for assistive MathJax rendering.'
     });
   }
 
@@ -1429,67 +1731,165 @@ const compressImage = async (base64: string, maxWidth = 1600, quality = 0.75): P
   });
 };
 
+const normalizeHtmlStructure = (html: string): string => {
+  if (!html || typeof html !== 'string') return '';
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(`<body>${html}</body>`, 'text/html');
+  const body = doc.body;
+
+  // 1. Convert any h3 inside page content to h4 to keep outer section h3 clean and page hierarchy uniform
+  body.querySelectorAll('h3').forEach(h3 => {
+    const h4 = doc.createElement('h4');
+    h4.innerHTML = h3.innerHTML;
+    if (h3.id) h4.id = h3.id;
+    h3.parentNode?.replaceChild(h4, h3);
+  });
+
+  // 2. Remove box containers (.definition, .theorem, .example, .important, .warning, .solution, .steps, .page-content)
+  // by cleanly unwrapping their child nodes into the parent!
+  const boxClasses = ['definition', 'theorem', 'example', 'important', 'warning', 'solution', 'steps', 'page-content'];
+  boxClasses.forEach(cls => {
+    body.querySelectorAll(`.${cls}`).forEach(el => {
+      const parent = el.parentNode;
+      if (!parent) return;
+      while (el.firstChild) {
+        parent.insertBefore(el.firstChild, el);
+      }
+      parent.removeChild(el);
+    });
+  });
+
+  // 3. Fix fragmented numbers where the question/section number is stranded in a <p> immediately before an <h4> or <h5>
+  // e.g. <p>24.</p><h4>What is Cauchyness good for?</h4> => <h4>24. What is Cauchyness good for?</h4>
+  const children = Array.from(body.children);
+  for (let i = 0; i < children.length - 1; i++) {
+    const current = children[i];
+    const next = children[i + 1];
+    if (current.tagName.toLowerCase() === 'p' && (next.tagName.toLowerCase() === 'h4' || next.tagName.toLowerCase() === 'h5')) {
+      const pText = current.textContent?.trim() || '';
+      if (/^(\d+[\.\)]|\(?\d+\)?|Q\d+[\.\)]?|Question\s*\d+[\.\:]?|Problem\s*\d+[\.\:]?|Ex\s*\d+[\.\:]?|Example\s*\d+[\.\:]?|Theorem\s*[\d\.]+[\.\:]?|\([a-z]\)|\([ivx]+\))$/i.test(pText)) {
+        next.innerHTML = `${pText} ${next.innerHTML}`.replace(/\s+/g, ' ');
+        current.remove();
+      }
+    }
+  }
+
+  // 4. Ensure table elements have proper accessible markup (WCAG 2.1)
+  body.querySelectorAll('table').forEach(table => {
+    const firstRow = table.querySelector('tr');
+    if (firstRow && table.querySelectorAll('th').length === 0) {
+      // Convert first row cells to th
+      firstRow.querySelectorAll('td').forEach(td => {
+        const th = doc.createElement('th');
+        th.innerHTML = td.innerHTML;
+        th.setAttribute('scope', 'col');
+        td.parentNode?.replaceChild(th, td);
+      });
+    } else {
+      table.querySelectorAll('th').forEach(th => {
+        if (!th.getAttribute('scope')) {
+          th.setAttribute('scope', 'col');
+        }
+      });
+    }
+  });
+
+  // 5. Wrap any bare text nodes in <p>
+  Array.from(body.childNodes).forEach(node => {
+    if (node.nodeType === Node.TEXT_NODE && node.textContent?.trim()) {
+      const p = doc.createElement('p');
+      p.textContent = node.textContent.trim();
+      body.replaceChild(p, node);
+    }
+  });
+
+  let resultHtml = body.innerHTML;
+
+  // 6. Fast regex normalization for single-dollar math ($...$ -> \(...\)) if not currency
+  resultHtml = resultHtml.replace(/\$(?!\d+\b|\s)(.+?)(?<!\s)\$/g, (match, formula) => {
+    // Only convert if it contains math operators, symbols, or variable expressions
+    if (/[\\_+^=<>{}a-zA-Z]/.test(formula)) {
+      return `\\( ${formula} \\)`;
+    }
+    return match;
+  });
+
+  return resultHtml;
+};
+
 const runWcagCleanup = async (html: string, pageNumber: number): Promise<string> => {
   const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
   const prompt = `
-    You are an accessibility expert specializing in WCAG 2.2 Level AA compliance.
+    You are an accessibility and document structure expert specializing in WCAG 2.1 Level AA compliance.
     
-    TASK: Clean up the following HTML transcription of handwritten lecture notes to ensure full WCAG 2.2 AA compliance.
+    TASK: Clean up the following HTML transcription of handwritten lecture notes to ensure full WCAG 2.1 AA compliance, uniform template structure, and clean presentation without boxes.
     
     CURRENT HTML (Page ${pageNumber}):
     ${html}
     
-    FIX THE FOLLOWING COMMON ISSUES:
-    1. Missing or poor alt text for images/diagrams. If you see a diagram, graph, or sketch, you MUST provide a detailed visual description in a <div class="visual-desc"> container immediately following it. This is MANDATORY.
-    2. Incorrect heading structures (ensure a logical hierarchy, starting from h4 for this page chunk).
-    3. Ensure all math is properly wrapped in \\( ... \\) or \\[ ... \\] for MathJax accessibility.
-    4. Ensure semantic elements are used correctly (e.g., <strong> for emphasis, <table> for data).
-    5. Fix any skipped heading levels.
+    CRITICAL RULES:
+    1. NEVER DROP NUMBERINGS OR HEADINGS:
+       - Preserve every question number, problem number, roman numeral, and lettered item (e.g. 1., 2., (a), (b), (i), (ii), Step 1:, Theorem 1.1, Example 2:).
+       - Ensure all main numbered questions, topics, and section titles use <h4> (e.g. <h4>1. Title</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>).
+       - NEVER use <h3> inside page content (reserve for page titles).
+       - Sub-headings should use <h5> (e.g. <h5>Step 1: Base Case</h5>).
+       - Never separate a number from its title (e.g. fix <p>24.</p><h4>Title</h4> into <h4>24. Title</h4>).
+    2. NO BOXES OR CALLOUT CONTAINERS:
+       - Remove all colored callout containers (<div class="definition">, <div class="theorem">, <div class="example">, <div class="important">, <div class="warning">, <div class="solution">, <div class="steps">).
+       - Unwrap their content into clean standard semantic HTML: <h4>, <h5>, <p>, <ul>, <ol>, <table>.
+    3. WCAG 2.1 TABLE & LIST SEMANTICS:
+       - Use <table> with <thead> and <th scope="col"> for tables.
+       - Use <ol><li>...</li></ol> for ordered lists and <ul><li>...</li></ul> for bullet lists.
+       - Ensure every block of explanatory text is enclosed in a <p> tag.
+    4. MATH DELIMITERS: Ensure all math uses MathJax \\( inline \\) and \\[ display \\]. NEVER use single or double dollar signs.
+    5. PRESERVE DIAGRAMS & ALTS: Do NOT remove or modify <diagram-placeholder> tags. Ensure their 'id' and 'alt' attributes remain intact with descriptive text.
     
     INSTRUCTIONS:
     - Return ONLY the cleaned HTML.
-    - Do not include any markdown code blocks or explanations.
-    - Maintain all original content, diagram placeholders, and formatting classes (.definition, .theorem, .visual-desc, .example, .important, .warning, .solution).
-    - CRITICAL: Do NOT remove or modify <diagram-placeholder> tags. Ensure their 'id' and 'alt' attributes remain EXACTLY as they are. If a placeholder is missing a detailed 'alt' attribute, fill it with a comprehensive description.
+    - Do not include markdown code blocks or explanations.
   `;
   
   try {
-    const response = await ai.models.generateContent({
-      model: "gemini-3.1-flash-lite-preview",
+    const response = await generateContentWithRetry(ai, {
+      model: GEMINI_MODEL,
       contents: [{ parts: [{ text: prompt }] }]
     });
-    return (response.text || '').replace(/```html|```/g, '').trim();
+    const result = (response.text || '').replace(/```html|```/g, '').trim();
+    return normalizeHtmlStructure(result);
   } catch (err) {
     console.error('Cleanup error:', err);
-    return html; // Return original if cleanup fails
+    return normalizeHtmlStructure(html);
   }
 };
 
-const autoDetectDiagrams = async (imageBase64: string, mainMode: 'fast' | 'customize' = 'fast'): Promise<ManualSelection[]> => {
+const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[]> => {
   const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
   const prompt = `
-    Identify all visual elements on this handwritten lecture notes page that are NOT standard text.
-    This includes:
-    - Diagrams, sketches, and drawings
-    - Mathematical graphs and coordinate systems (include axes and labels)
-    - Flowcharts and process diagrams
-    - Chemical structures and molecular models
-    - Circuit diagrams and logic gates
-    - Tables that are drawn by hand
-    
-    CRITICAL: The bounding box [ymin, xmin, ymax, xmax] must TIGHTLY encompass the entire visual element. 
-    - This MUST include all associated labels, axis titles, legends, and captions that are physically part of the diagram.
-    - If a diagram has a title above or a caption below, include it in the box.
-    - Be extremely precise. Do not cut off any part of the drawing or its labels.
-    - If multiple small diagrams are grouped together with a single label, treat them as one visual element.
-    
+    Analyze this handwritten lecture notes page and identify ONLY substantial standalone diagrams, graphs, illustrations, or figures.
+
+    EXCLUSION RULES (CRITICAL):
+    - DO NOT detect small inline arrows (e.g. ->, =>, ↑, ↓), minus signs, fraction bars, underlines, or isolated math symbols.
+    - DO NOT detect bullet points, single letters, page numbers, simple boxed words, or individual math equations.
+    - DO NOT detect text annotations, superscript/subscript markings, or simple formula labels as separate diagrams.
+
+    INCLUSION RULES:
+    - Complete coordinate graphs with axes, data curves, and labels.
+    - Standalone drawings, sketches, geometric figures, and physical illustrations.
+    - Flowcharts and process block diagrams (GROUP the entire flowchart with all connected boxes and arrows into ONE unified bounding box).
+    - Chemical molecular structures and circuit schematics.
+    - Hand-drawn data tables and matrix diagrams.
+
+    GROUPING MANDATE:
+    - If a visual element contains multiple connected parts (e.g. arrows connecting nodes in a flowchart, or a diagram with a caption/title), encompass the ENTIRE visual assembly in ONE single bounding box [ymin, xmin, ymax, xmax].
+    - NEVER crop individual arrows or individual nodes of a diagram separately.
+
     Return ONLY a JSON array of objects with 'box_2d' property in normalized coordinates (0-1000).
     Example: [{"box_2d": [100, 200, 300, 400]}]
   `;
   
   try {
-    const response = await ai.models.generateContent({
-      model: mainMode === 'fast' ? "gemini-3.1-flash-lite-preview" : "gemini-3-flash-preview",
+    const response = await generateContentWithRetry(ai, {
+      model: GEMINI_FAST_VISION_MODEL,
       contents: [
         {
           parts: [
@@ -1498,13 +1898,9 @@ const autoDetectDiagrams = async (imageBase64: string, mainMode: 'fast' | 'custo
           ]
         }
       ],
-      config: mainMode === 'fast' ? {
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW
-        },
-        responseMimeType: "application/json"
-      } : {
-        responseMimeType: "application/json"
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.1
       }
     });
     
@@ -1513,7 +1909,6 @@ const autoDetectDiagrams = async (imageBase64: string, mainMode: 'fast' | 'custo
       data = JSON.parse(response.text || '[]');
     } catch (e) {
       console.error('JSON parse error:', e);
-      // Try to extract JSON from markdown if it's there
       const match = response.text?.match(/\[\s*\{.*\}\s*\]/s);
       if (match) {
         try {
@@ -1526,13 +1921,60 @@ const autoDetectDiagrams = async (imageBase64: string, mainMode: 'fast' | 'custo
     
     if (!Array.isArray(data)) data = [];
 
-    return data.map((item: any) => ({
+    // Filter out micro-crops (small arrows, minus signs, single symbols)
+    const MIN_DIMENSION = 35; // ~3.5% of page width/height
+    const MIN_AREA = 2000; // ~0.2% total page area
+
+    const validBoxes = data.filter((item: any) => {
+      if (!item.box_2d || !Array.isArray(item.box_2d) || item.box_2d.length < 4) return false;
+      const [ymin, xmin, ymax, xmax] = item.box_2d;
+      const height = Math.abs(ymax - ymin);
+      const width = Math.abs(xmax - xmin);
+      const area = height * width;
+
+      // Must meet minimum height/width or area
+      if (height < MIN_DIMENSION && width < MIN_DIMENSION) return false;
+      if (area < MIN_AREA) return false;
+      // Filter out thin lines (e.g. underlines or standalone arrows)
+      if (height < 20 || width < 20) return false;
+
+      return true;
+    }).map((item: any) => item.box_2d as number[]);
+
+    // Merge overlapping or near-adjacent boxes to keep multi-part flowcharts/diagrams intact
+    const mergedBoxes: number[][] = [];
+    for (const box of validBoxes) {
+      let [ymin1, xmin1, ymax1, xmax1] = box;
+      let merged = false;
+      for (let i = 0; i < mergedBoxes.length; i++) {
+        const [ymin2, xmin2, ymax2, xmax2] = mergedBoxes[i];
+        const PADDING = 25; // 2.5% padding distance for proximity merge
+        const xOverlap = Math.max(0, Math.min(xmax1, xmax2) - Math.max(xmin1, xmin2) + PADDING);
+        const yOverlap = Math.max(0, Math.min(ymax1, ymax2) - Math.max(ymin1, ymin2) + PADDING);
+
+        if (xOverlap > 0 && yOverlap > 0) {
+          mergedBoxes[i] = [
+            Math.min(ymin1, ymin2),
+            Math.min(xmin1, xmin2),
+            Math.max(ymax1, ymax2),
+            Math.max(xmax1, xmax2)
+          ];
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        mergedBoxes.push([ymin1, xmin1, ymax1, xmax1]);
+      }
+    }
+
+    return mergedBoxes.map((box: number[]) => ({
       id: Math.random().toString(36).substr(2, 9),
       bounds: {
-        ymin: item.box_2d[0],
-        xmin: item.box_2d[1],
-        ymax: item.box_2d[2],
-        xmax: item.box_2d[3]
+        ymin: box[0],
+        xmin: box[1],
+        ymax: box[2],
+        xmax: box[3]
       },
       points: []
     }));
@@ -1545,9 +1987,6 @@ const autoDetectDiagrams = async (imageBase64: string, mainMode: 'fast' | 'custo
 const getTemplateCss = (options: StylingOptions) => `
     :root {
         --primary-color: ${options.primaryColor};
-        --sidebar-bg: ${options.sidebarBg};
-        --sidebar-text: ${options.sidebarText};
-        --sidebar-hover: #34495e;
         --content-max-width: ${options.contentMaxWidth};
     }
 
@@ -1559,68 +1998,12 @@ const getTemplateCss = (options: StylingOptions) => `
         padding: 0;
         background-color: #f8f9fa;
         color: #212529;
-        display: flex;
         min-height: 100vh;
-    }
-    
-    .sidebar {
-        width: 160px;
-        background-color: var(--sidebar-bg);
-        color: var(--sidebar-text);
-        position: fixed;
-        top: 0;
-        bottom: 0;
-        left: 0;
-        overflow-y: auto;
-        padding: 20px 10px;
-        z-index: 100;
-        box-shadow: 4px 0 10px rgba(0,0,0,0.1);
-    }
-
-    .sidebar h2 {
-        font-size: 1.1rem;
-        text-transform: uppercase;
-        letter-spacing: 0.1em;
-        margin-bottom: 25px;
-        padding-bottom: 15px;
-        border-bottom: 1px solid rgba(255,255,255,0.1);
-        color: var(--primary-color);
-    }
-
-    .sidebar nav ul {
-        list-style: none;
-        padding: 0;
-        margin: 0;
-    }
-
-    .sidebar nav li {
-        margin-bottom: 8px;
-    }
-
-    .sidebar nav a {
-        color: var(--sidebar-text);
-        text-decoration: none;
-        display: flex;
-        align-items: center;
-        padding: 10px 15px;
-        border-radius: 8px;
-        transition: all 0.2s ease;
-        font-size: 0.95rem;
-    }
-
-    .sidebar nav a:hover {
-        background-color: var(--sidebar-hover);
-        transform: translateX(5px);
-    }
-
-    .sidebar nav a.active {
-        background-color: var(--primary-color);
-        color: white;
     }
 
     .main-wrapper {
-        margin-left: 160px;
-        flex: 1;
+        width: 100%;
+        min-height: 100vh;
         display: flex;
         flex-direction: column;
     }
@@ -1632,6 +2015,8 @@ const getTemplateCss = (options: StylingOptions) => `
         background-color: white;
         box-shadow: 0 0 20px rgba(0,0,0,0.05);
         min-height: 100vh;
+        width: 100%;
+        box-sizing: border-box;
     }
 
     .doc-header {
@@ -1673,77 +2058,72 @@ const getTemplateCss = (options: StylingOptions) => `
     }
 
     @media (max-width: 1024px) {
-        body {
-            flex-direction: column;
-        }
-        .sidebar {
-            width: 100%;
-            position: relative;
-            height: auto;
-            padding: 20px;
-        }
-        .main-wrapper {
-            margin-left: 0;
-        }
         main {
             padding: 30px 20px;
         }
     }
     
     h3 { 
-        color: #2c3e50; 
-        border-bottom: 3px solid var(--primary-color); 
+        color: #1e293b; 
+        border-bottom: 2px solid var(--primary-color); 
         padding-bottom: 8px;
-        margin-top: 30px;
-        font-size: 1.5em;
+        margin-top: 35px;
+        margin-bottom: 15px;
+        font-size: 1.4em;
+        font-weight: 700;
     }
     h4 { 
-        color: #34495e; 
-        border-left: 4px solid var(--primary-color);
-        padding-left: 15px;
-        margin-top: 25px;
-        font-size: 1.3em;
+        color: #1e293b; 
+        border-left: 3px solid var(--primary-color);
+        padding-left: 12px;
+        margin-top: 28px;
+        margin-bottom: 12px;
+        font-size: 1.2em;
+        font-weight: 700;
+        line-height: 1.4;
     }
     h5 { 
-        color: #5a6c7d; 
-        font-size: 1.1em;
+        color: #334155; 
+        font-size: 1.05em;
+        font-weight: 600;
         margin-top: 20px;
+        margin-bottom: 8px;
     }
     
-    .definition {
-        background-color: #e8f5e8;
-        padding: 15px;
-        border: 1px solid #28a745;
-        border-radius: 8px;
-        margin: 15px 0;
-        border-left: 5px solid #28a745;
+    p {
+        margin: 10px 0;
+        line-height: 1.65;
+        color: #334155;
     }
-    
-    .theorem {
-        background-color: #fff3cd;
-        padding: 15px;
-        border: 1px solid #ffc107;
-        border-radius: 8px;
-        margin: 15px 0;
-        border-left: 5px solid #ffc107;
+
+    ul, ol {
+        margin: 10px 0 10px 24px;
+        padding: 0;
+        color: #334155;
+        line-height: 1.65;
     }
-    
-    .example {
-        background-color: #f8f9fa;
-        padding: 15px;
-        border: 1px solid #6c757d;
-        border-radius: 8px;
-        margin: 15px 0;
-        border-left: 5px solid var(--primary-color);
+
+    li {
+        margin-bottom: 6px;
     }
-    
-    .important {
-        background-color: #d1ecf1;
-        padding: 15px;
-        border: 1px solid #17a2b8;
-        border-radius: 8px;
-        margin: 15px 0;
-        border-left: 5px solid #17a2b8;
+
+    blockquote {
+        border-left: 3px solid #cbd5e1;
+        padding: 8px 16px;
+        margin: 16px 0;
+        color: #475569;
+        font-style: italic;
+        background-color: #f8fafc;
+        border-radius: 0 4px 4px 0;
+    }
+
+    /* Unboxed reset styles for backward compatibility - no colored border boxes */
+    .definition, .theorem, .example, .important, .warning, .steps, .solution {
+        background: transparent;
+        border: none;
+        padding: 0;
+        margin: 10px 0;
+        border-radius: 0;
     }
 
     .side-by-side-container {
@@ -1757,13 +2137,20 @@ const getTemplateCss = (options: StylingOptions) => `
     .side-by-side-image {
         position: sticky;
         top: 20px;
+        text-align: center;
+        max-width: 100%;
     }
 
     .side-by-side-image img {
-        width: 100%;
+        max-width: 100%;
+        max-height: 75vh;
+        width: auto;
         height: auto;
+        object-fit: contain;
         border-radius: 8px;
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        display: block;
+        margin: 0 auto;
     }
 
     @media (max-width: 768px) {
@@ -1776,41 +2163,46 @@ const getTemplateCss = (options: StylingOptions) => `
         }
     }
     
-    .warning {
-        background-color: #f8d7da;
-        padding: 15px;
-        border: 1px solid #dc3545;
-        border-radius: 8px;
-        margin: 15px 0;
-        border-left: 5px solid #dc3545;
-    }
-    
     .visual-desc {
-        background-color: #e9ecef;
-        padding: 12px;
-        border-left: 4px solid #6c757d;
+        background-color: #f8fafc;
+        padding: 14px 18px;
+        border-left: 4px solid #64748b;
         font-style: italic;
-        margin: 15px 0;
-        border-radius: 0 5px 5px 0;
+        margin: 18px 0;
+        border-radius: 0 6px 6px 0;
+        font-size: 0.92em;
+        color: #334155;
+        line-height: 1.6;
     }
 
-    .inline-diagram-container { margin: 40px 0; text-align: center; }
-    .inline-diagram-container img { display: block; margin: 0 auto; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 100%; height: auto; }
-    .inline-diagram-caption { margin-top: 12px; font-size: 0.9em; color: #78716c; font-style: italic; font-weight: 500; }
-    
-    .steps {
-        background-color: #f1f3f4;
-        padding: 15px;
-        border-radius: 8px;
-        margin: 15px 0;
+    .inline-diagram-container {
+        margin: 32px auto;
+        text-align: center;
+        max-width: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
     }
-    
-    .solution {
-        background-color: #f0f8f0;
-        padding: 15px;
+    .inline-diagram-container img {
+        display: block;
+        margin: 0 auto;
         border-radius: 8px;
-        margin: 15px 0;
-        border-left: 4px solid #28a745;
+        box-shadow: 0 4px 14px rgba(0,0,0,0.08);
+        border: 1px solid #e2e8f0;
+        max-width: 100%;
+        max-height: 500px;
+        width: auto;
+        height: auto;
+        object-fit: contain;
+    }
+    .inline-diagram-caption {
+        margin-top: 12px;
+        font-size: 0.9em;
+        color: #475569;
+        font-style: italic;
+        font-weight: 500;
+        line-height: 1.5;
+        max-width: 680px;
     }
     
     .page-content {
@@ -1821,22 +2213,29 @@ const getTemplateCss = (options: StylingOptions) => `
     }
 
     figure {
-        margin: 20px 0;
+        margin: 24px auto;
         text-align: center;
+        max-width: 100%;
     }
 
     figure img {
-        border: 2px solid #dee2e6;
-        box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        border: 1px solid #cbd5e1;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.08);
         max-width: 100%;
+        max-height: 520px;
+        width: auto;
         height: auto;
-        border-radius: 4px;
+        object-fit: contain;
+        border-radius: 6px;
+        display: block;
+        margin: 0 auto;
     }
 
     figcaption {
         margin-top: 10px;
         font-size: 0.9em;
-        color: #6c757d;
+        color: #64748b;
+        font-style: italic;
     }
 
     hr {
@@ -1848,19 +2247,28 @@ const getTemplateCss = (options: StylingOptions) => `
     table {
         border-collapse: collapse;
         width: 100%;
-        margin: 15px 0;
+        margin: 20px 0;
+        font-size: 0.95em;
+    }
+    caption {
+        font-weight: 700;
+        color: #1e293b;
+        margin-bottom: 8px;
+        text-align: left;
+        font-size: 1em;
     }
     th, td {
-        border: 1px solid #dee2e6;
-        padding: 12px;
+        border: 1px solid #cbd5e1;
+        padding: 12px 16px;
         text-align: left;
     }
     th {
-        background-color: #e9ecef;
-        font-weight: bold;
+        background-color: #f1f5f9;
+        color: #0f172a;
+        font-weight: 700;
     }
     tr:nth-child(even) {
-        background-color: #f8f9fa;
+        background-color: #f8fafc;
     }
 `;
 
@@ -1876,9 +2284,9 @@ export default function App() {
   const [results, setResults] = useState<PageResult[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview');
-  const [mainMode, setMainMode] = useState<'customize' | 'fast'>('fast');
   const [conversionMode, setConversionMode] = useState<'transcription' | 'inline-diagrams' | 'side-by-side'>('inline-diagrams');
   const [diagramDetectionMode, setDiagramDetectionMode] = useState<'manual' | 'auto'>('auto');
+  const [noteLayoutFormat, setNoteLayoutFormat] = useState<'continuous' | 'paginated'>('continuous');
   const [customizeSubMode, setCustomizeSubMode] = useState<'inline' | 'notes'>('inline');
   const [originalFileBase64, setOriginalFileBase64] = useState<string | null>(null);
   const [originalFile, setOriginalFile] = useState<File | null>(null);
@@ -1898,8 +2306,6 @@ export default function App() {
     contentMaxWidth: '1100px',
     lineHeight: '1.6',
     fontSize: '16px',
-    sidebarBg: '#0c0d0d',
-    sidebarText: '#ecf0f1',
   });
   const [modalViewMode, setModalViewMode] = useState<'editor' | 'preview' | 'split'>('split');
   const modalPreviewRef = useRef<HTMLDivElement>(null);
@@ -1927,19 +2333,19 @@ export default function App() {
     const newManualSelections: Record<number, ManualSelection[]> = { ...manualSelections };
     
     try {
-      const CONCURRENCY_LIMIT = mainMode === 'fast' ? 10 : 5;
+      const CONCURRENCY_LIMIT = 4;
       let completedCount = 0;
 
       const detectSinglePage = async (preview: PagePreview) => {
-        // Compress image for detection to speed up upload
+        // Fast, compact image compression for high-speed coordinate detection
         const compressed = await compressImage(
           preview.imageBase64, 
-          mainMode === 'fast' ? 1024 : 1600, 
-          0.5
+          1200, 
+          0.70
         );
         const imageBase64 = compressed.split(',')[1];
         
-        const detections = await autoDetectDiagrams(imageBase64, mainMode);
+        const detections = await autoDetectDiagrams(imageBase64);
         newManualSelections[preview.pageNumber] = detections;
         completedCount++;
         setProgress({ current: completedCount, total: activePreviews.length });
@@ -1948,13 +2354,16 @@ export default function App() {
       for (let i = 0; i < activePreviews.length; i += CONCURRENCY_LIMIT) {
         const batch = activePreviews.slice(i, i + CONCURRENCY_LIMIT);
         await Promise.all(batch.map(preview => detectSinglePage(preview)));
+        if (i + CONCURRENCY_LIMIT < activePreviews.length) {
+          await delay(100); // Minimal pacing delay
+        }
       }
 
       setManualSelections(newManualSelections);
       return newManualSelections;
     } catch (err) {
       console.error(err);
-      setError('Auto-detection failed. Please try manual selection.');
+      setError(formatErrorMessage(err, 'Auto-detection failed. Please try manual selection.'));
       return {};
     } finally {
       setIsProcessing(false);
@@ -2106,13 +2515,13 @@ export default function App() {
       const totalPages = activePreviews.length;
       setProgress({ current: 0, total: totalPages });
 
-      const CONCURRENCY_LIMIT = mainMode === 'fast' ? 10 : 5;
+      const CONCURRENCY_LIMIT = 3;
       const processSinglePage = async (preview: PagePreview) => {
         const i = preview.pageNumber;
         const selections = (providedSelections || manualSelections)[i] || [];
         
         // 4. Intelligent Caching check
-        const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selections.length}_${mainMode}`;
+        const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selections.length}`;
         if (resultCache.has(cacheKey)) {
           const cached = resultCache.get(cacheKey)!;
           setResults(prev => [...prev, cached].sort((a, b) => a.pageNumber - b.pageNumber));
@@ -2121,47 +2530,86 @@ export default function App() {
           return;
         }
 
-        // 1. Client-Side Image Compression
+        // 1. Client-Side Image Compression (Crisp yet efficient for multimodal transcription)
         const compressedBase64Full = await compressImage(
           preview.imageBase64, 
-          mainMode === 'fast' ? 1024 : 1600, 
-          mainMode === 'fast' ? 0.5 : 0.75
+          1500, 
+          0.80
         );
         const imageBase64 = compressedBase64Full.split(',')[1];
 
         const transcriptionPrompt = `
-          Convert the attached handwritten lecture notes page into a WCAG 2.2 Level AA compliant HTML document chunk.
+          Convert the attached handwritten lecture notes page into a WCAG 2.1 Level AA compliant, clean, semantic HTML document chunk.
           
-          CRITICAL REQUIREMENT: The output HTML must be a PAGE BY PAGE transcription. It should NOT deviate from the original handwritten notes in terms of content, structure, or sequence. Do not summarize, omit, or add information that isn't in the image.
+          CRITICAL PRESERVATION OF NUMBERINGS & HEADINGS (DO NOT MISS OR DROP ANY):
+          - Transcribe ALL item numbers, question numbers, roman numerals, letters, steps, and section indicators EXACTLY as written (e.g. 1., 2., 3., (a), (b), (i), (ii), Step 1:, Problem 1:, Q1:, Example 2:, Theorem 3.1:).
+          - NEVER omit, skip, or re-number any items.
+          - ALL main question titles, topic headings, problem titles, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>Problem 3: Finding Supremum</h4>, <h4>24. What is Cauchyness good for?</h4>).
+          - NEVER use <h3> inside the page content (reserved for page title).
+          - NEVER separate a number from its heading text (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS output <h4>24. Title</h4>).
+          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Step 1: Compute derivative</h5>, <h5>Sequential Option:</h5>).
+          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
+          - For ordered lists of items, use semantic <ol><li>...</li></ol>. For bulleted items, use <ul><li>...</li></ul>.
+
+          CRITICAL ACCURACY & CONTENT MANDATE:
+          - Transcribe every word, formula, and symbol exactly as written.
+          - Do NOT summarize, omit, rephrase, or add information that is not in the image.
+          - Preserve all worked examples with step-by-step solutions exactly as written.
           
-          Key Requirements:
-          1. VISUAL DESCRIPTIONS (MANDATORY): For EVERY diagram, graph, sketch, or visual element found on the page, you MUST provide a detailed visual description inside a <div class="visual-desc"> container. 
-             - Start the description with a bold header: <strong>Visual Description:</strong>
-             - Be extremely detailed. Explain axes, trends, labels, and relationships.
-             - This is CRITICAL for accessibility. Every visual element MUST have a corresponding description.
-          2. Use proper MathJax delimiters: \\(inline math\\) and \\[display math\\]
-          3. Maintain semantic HTML structure with proper heading hierarchy (start at h4 for major topics within this page).
-          4. Apply appropriate color-coded containers:
-             - <div class="definition"> for definitions
-             - <div class="theorem"> for theorems/laws
-             - <div class="example"> for examples
-             - <div class="important"> for key notes
-             - <div class="warning"> for warnings
-             - <div class="solution"> for example solutions
-             - <div class="visual-desc"> for detailed visual descriptions (as mentioned in point 1).
-          5. Preserve all worked examples with step-by-step solutions exactly as written.
-          6. Keep natural paragraph flow - avoid excessive bullet points unless they are in the original notes.
-          7. Use tables only for structured data.
-          8. Bold only for critical terms (Definition:, Theorem:, etc.).
-          9. Maintain academic tone and precision.
-          10. Return ONLY the HTML content that would go inside a <div class="page-content"> tag. Do not include the <div> tag itself or any markdown code blocks.
+          NO BOXES OR CALLOUT CONTAINERS (STRICT MANDATE):
+          - NEVER put content into colored boxes, card containers, or decorative wrappers.
+          - DO NOT use <div class="definition">, <div class="theorem">, <div class="example">, <div class="important">, <div class="warning">, <div class="solution">, <div class="steps">, or any arbitrary wrapper divs.
+          - All content MUST flow naturally using standard, unboxed semantic HTML tags: <h4>, <h5>, <p>, <ul>, <ol>, <li>, <blockquote>, <table>, <code>.
+          - If a note is a definition, theorem, example, solution, or remark, present it as clean text with inline bold labeling (e.g. <p><strong>Definition:</strong> [text]</p>, <p><strong>Theorem [Name]:</strong> [statement]</p>, <p><strong>Example:</strong> [text]</p>).
+
+          TABLE & DATA ACCESSIBILITY (WCAG 2.1):
+          - If tabular data is present, format it using standard <table>, <caption>, <thead>, and <th scope="col"> elements for full accessibility.
+
+          MATH RENDERING (EXTREMELY IMPORTANT):
+          - Use proper MathJax delimiters: \\( inline math \\) and \\[ display math \\].
+          - NEVER use single dollar signs ($) or double dollar signs ($$) for math.
+          - If a formula is on its own line in the notes, use \\[ ... \\].
+          - Ensure all mathematical symbols, sub/superscripts, integrals, Greek letters, and equations are captured with 100% LaTeX precision.
+
+          VISUAL DESCRIPTIONS:
+          - For any diagram, graph, or illustration where inline diagram crop is not used, provide a detailed description inside <div class="visual-desc"><strong>Visual Description:</strong> ...</div>.
+
+          Return ONLY the clean HTML chunk. Do not include markdown code fences (\`\`\`html) or wrapper <div class="page-content">.
         `;
 
         const inlineDiagramsPrompt = `
-          Convert the attached handwritten lecture notes page into a PAGE BY PAGE transcription with INLINE DIAGRAMS.
+          Convert the attached handwritten lecture notes page into a clean, WCAG 2.1 Level AA compliant semantic HTML document chunk with INLINE DIAGRAMS.
           
-          CRITICAL REQUIREMENT: The output HTML must be a PAGE BY PAGE transcription, identical in content and structure to the original notes. 
+          CRITICAL PRESERVATION OF NUMBERINGS & HEADINGS (DO NOT MISS OR DROP ANY):
+          - Transcribe ALL item numbers, question numbers, roman numerals, letters, steps, and section indicators EXACTLY as written (e.g. 1., 2., 3., (a), (b), (i), (ii), Step 1:, Problem 1:, Q1:, Example 2:, Theorem 3.1:).
+          - NEVER omit, skip, or re-number any items.
+          - ALL main question titles, topic headings, problem titles, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>Problem 3: Finding Supremum</h4>, <h4>24. What is Cauchyness good for?</h4>).
+          - NEVER use <h3> inside the page content (reserved for page title).
+          - NEVER separate a number from its heading text (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS output <h4>24. Title</h4>).
+          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Step 1: Compute derivative</h5>, <h5>Sequential Option:</h5>).
+          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
+          - For ordered lists of items, use semantic <ol><li>...</li></ol>. For bulleted items, use <ul><li>...</li></ul>.
+
+          CRITICAL ACCURACY & CONTENT MANDATE:
+          - Transcribe every word, formula, and symbol exactly as written.
+          - Do NOT summarize, omit, rephrase, or add information that is not in the image.
+          - Preserve all worked examples with step-by-step solutions exactly as written.
           
+          NO BOXES OR CALLOUT CONTAINERS (STRICT MANDATE):
+          - NEVER put content into colored boxes, card containers, or decorative wrappers.
+          - DO NOT use <div class="definition">, <div class="theorem">, <div class="example">, <div class="important">, <div class="warning">, <div class="solution">, <div class="steps">, or any arbitrary wrapper divs.
+          - All content MUST flow naturally using standard, unboxed semantic HTML tags: <h4>, <h5>, <p>, <ul>, <ol>, <li>, <blockquote>, <table>, <code>.
+          - If a note is a definition, theorem, example, solution, or remark, present it as clean text with inline bold labeling (e.g. <p><strong>Definition:</strong> [text]</p>, <p><strong>Theorem [Name]:</strong> [statement]</p>, <p><strong>Example:</strong> [text]</p>).
+
+          TABLE & DATA ACCESSIBILITY (WCAG 2.1):
+          - If tabular data is present, format it using standard <table>, <caption>, <thead>, and <th scope="col"> elements for full accessibility.
+
+          MATH RENDERING (EXTREMELY IMPORTANT):
+          - Use proper MathJax delimiters: \\( inline math \\) and \\[ display math \\].
+          - NEVER use single dollar signs ($) or double dollar signs ($$) for math.
+          - If a formula is on its own line in the notes, use \\[ ... \\].
+          - Ensure all mathematical symbols, sub/superscripts, integrals, Greek letters, and equations are captured with 100% LaTeX precision.
+
           DIAGRAM PLACEMENT (MANDATORY): 
           I have manually identified ${selections.length} diagrams on this page at the following normalized coordinates [ymin, xmin, ymax, xmax] (0-1000):
           ${selections.map((s, idx) => `diag-${idx}: [${s.bounds.ymin}, ${s.bounds.xmin}, ${s.bounds.ymax}, ${s.bounds.xmax}] ${s.alt ? `(User Provided Alt: ${s.alt})` : ''}`).join('\n')}
@@ -2172,56 +2620,15 @@ export default function App() {
           ALT TEXT GUIDELINES (CRITICAL FOR ACCESSIBILITY):
           - MANDATORY: The 'alt' attribute MUST NOT be empty. You MUST provide a comprehensive, high-fidelity description for every diagram.
           - If a 'User Provided Alt' is given, use it as a starting point but expand it into a full technical description.
-          - If NO 'User Provided Alt' is given, you MUST generate a complete description from scratch based on the visual content.
-          - Identify the type of diagram (e.g., "Line graph showing...", "Flowchart of...").
-          - Describe the main components, their spatial relationships, and their significance.
-          - For graphs: Explicitly state the X and Y axis labels, the units, the range of data, and describe the specific trend or key data points (e.g., "The curve peaks at x=5, y=10").
-          - For flowcharts: Describe every node and every connecting arrow/path in sequence.
-          - For chemical/circuit diagrams: List every element and how they are connected.
-          - Include ALL text, labels, or formulas that are part of the diagram itself.
-          - Aim for a description that allows a visually impaired student to fully understand the educational content of the diagram.
-          
-          Key Requirements:
-          1. Use proper MathJax delimiters: \\(inline math\\) and \\[display math\\]
-          2. Maintain semantic HTML structure with proper heading hierarchy (start at h4 for major topics within this page).
-          3. Apply appropriate color-coded containers:
-             - <div class="definition"> for definitions
-             - <div class="theorem"> for theorems/laws
-             - <div class="example"> for examples
-             - <div class="important"> for key notes
-             - <div class="warning"> for warnings
-             - <div class="solution"> for example solutions
-          4. NO VISUAL DESCRIPTION DIV: Do NOT include a separate <div class="visual-desc"> for diagrams that have a <diagram-placeholder>. The detailed description MUST be contained entirely within the 'alt' attribute of the placeholder tag. This text will be automatically rendered as a visible, styled description below the image in the final document.
-          5. Preserve all worked examples with step-by-step solutions exactly as written.
-          6. Keep natural paragraph flow - avoid excessive bullet points unless they are in the original notes.
-          7. Use tables only for structured data.
-          8. Bold only for critical terms (Definition:, Theorem:, etc.).
-          9. Maintain academic tone and precision.
-          10. Return ONLY the HTML content that would go inside a <div class="page-content"> tag. Do not include the <div> tag itself or any markdown code blocks.
-          11. IMPORTANT: Ensure EVERY diagram identified above has a corresponding <diagram-placeholder> in your output. Do not skip any.
+          - If NO 'User Provided Alt' is given, generate a complete description from scratch based on the visual content explaining axes, trends, labels, formulas, and connections.
+          - Do NOT create a separate <div class="visual-desc"> for diagrams with a <diagram-placeholder>; the description belongs in the 'alt' attribute.
+
+          Return ONLY the clean HTML chunk. Do not include markdown code fences (\`\`\`html) or wrapper <div class="page-content">.
         `;
 
-        const fastPrompt = `
-          Convert the attached handwritten lecture notes page into a simple, accessible HTML transcription.
-          
-          DIAGRAM PLACEMENT: 
-          I have identified ${selections.length} diagrams at these coordinates:
-          ${selections.map((s, idx) => `diag-${idx}: [${s.bounds.ymin}, ${s.bounds.xmin}, ${s.bounds.ymax}, ${s.bounds.xmax}]`).join('\n')}
+        const prompt = (conversionMode === 'transcription' || conversionMode === 'side-by-side') ? transcriptionPrompt : inlineDiagramsPrompt;
 
-          In the HTML, place <diagram-placeholder id="diag-N" ymin="Y1" xmin="X1" ymax="Y2" xmax="X2" alt="Detailed description"></diagram-placeholder> where they appear.
-          
-          REQUIREMENTS:
-          1. Direct transcription: Transcribe text exactly as written.
-          2. Minimal styling: Use basic tags (h4, p, ul, ol, table). Do NOT use complex color-coded containers.
-          3. MathJax: Use \\(inline\\) and \\[display\\] math.
-          4. Visual Descriptions: Provide a detailed 'alt' attribute for every <diagram-placeholder>.
-          5. Return ONLY the HTML content. No markdown blocks.
-        `;
-
-        const prompt = mainMode === 'fast' ? fastPrompt : ((conversionMode === 'transcription' || conversionMode === 'side-by-side') ? transcriptionPrompt : inlineDiagramsPrompt);
-
-        const response = await ai.models.generateContent({
-          model: mainMode === 'fast' ? "gemini-3.1-flash-lite-preview" : "gemini-3-flash-preview",
+        const response = await generateContentWithRetry(ai, {
           contents: [
             {
               parts: [
@@ -2229,15 +2636,11 @@ export default function App() {
                 { inlineData: { mimeType: "image/jpeg", data: imageBase64 } }
               ]
             }
-          ],
-          config: mainMode === 'fast' ? {
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW
-            }
-          } : undefined
+          ]
         });
 
         let cleanedHtml = (response.text || '').replace(/```html|```/g, '').trim();
+        cleanedHtml = normalizeHtmlStructure(cleanedHtml);
         const diagrams: DiagramData[] = [];
 
         // If in inline-diagrams mode, process placeholders and crop images
@@ -2305,12 +2708,13 @@ export default function App() {
           cleanedHtml = doc.body.innerHTML;
         }
 
-        // 3. Concurrent WCAG Cleanup (Skip in Fast Mode for speed)
-        if (mainMode !== 'fast') {
-          const issues = checkAccessibility(cleanedHtml);
-          if (issues.length > 0) {
-            cleanedHtml = await runWcagCleanup(cleanedHtml, i);
-          }
+        // 3. Instant High-Speed WCAG Normalization & Cleanup
+        cleanedHtml = normalizeHtmlStructure(cleanedHtml);
+        
+        // Only run secondary LLM cleanup if the structure is severely incomplete or empty
+        if (!cleanedHtml || cleanedHtml.trim().length < 20) {
+          cleanedHtml = await runWcagCleanup(cleanedHtml, i);
+          cleanedHtml = normalizeHtmlStructure(cleanedHtml);
         }
 
         const accessibilityIssues = checkAccessibility(cleanedHtml);
@@ -2335,12 +2739,15 @@ export default function App() {
       for (let i = 0; i < activePreviews.length; i += CONCURRENCY_LIMIT) {
         const batch = activePreviews.slice(i, i + CONCURRENCY_LIMIT);
         await Promise.all(batch.map(p => processSinglePage(p)));
+        if (i + CONCURRENCY_LIMIT < activePreviews.length) {
+          await delay(150); // Minimal pacing delay
+        }
       }
 
       setStep('results');
     } catch (err) {
       console.error(err);
-      setError('An error occurred while processing the PDF. Please try again.');
+      setError(formatErrorMessage(err, 'An error occurred while processing the PDF. Please try again.'));
     } finally {
       setIsProcessing(false);
     }
@@ -2367,7 +2774,7 @@ export default function App() {
         }
 
         const prompt = `
-          You are an expert academic editor. Below is a page by page HTML transcription of a handwritten lecture notes page.
+          You are an expert academic editor specializing in clean HTML and WCAG 2.2 AA accessibility. Below is an HTML chunk transcribed from handwritten lecture notes.
           
           USER REQUEST: "${userRequest}"
           
@@ -2375,21 +2782,19 @@ export default function App() {
           ${currentResult.htmlContent}
           
           INSTRUCTIONS:
-          1. Apply the user's request to the HTML content.
-          2. Maintain the existing page by page transcription quality.
-          3. DO NOT remove or modify any <diagram-placeholder> tags unless specifically requested.
-          4. Ensure every diagram has a detailed visual description. If missing, add one in a <div class="visual-desc"> or update the 'alt' attribute of the placeholder.
-          5. Preserve all MathJax formatting (\\( ... \\) and \\[ ... \\]).
-          6. Keep the semantic structure (headings, color-coded divs like .definition, .theorem, etc.).
-          7. Return ONLY the updated HTML content that goes inside the page container. Do not include markdown code blocks.
+          1. Apply the user's request precisely.
+          2. NO BOXES: Never wrap content in colored box containers (<div class="definition">, <div class="theorem">, <div class="example">, etc.). Use clean semantic HTML tags (<h4>, <h5>, <p>, <ul>, <ol>, <table>).
+          3. UNIFORM HEADING STRUCTURE: Use <h4> for all primary numbered questions/topics/sections (e.g. <h4>24. What is Cauchyness good for?</h4>), never separate numbers into a <p> tag before <h4>, and use <h5> for sub-headings.
+          4. DO NOT remove or modify any <diagram-placeholder> tags unless specifically requested.
+          5. Preserve all MathJax formatting (\\( inline \\) and \\[ display \\]).
+          6. Return ONLY the updated HTML content. Do not include markdown code blocks.
         `;
 
-        const response = await ai.models.generateContent({
-          model: "gemini-3-flash-preview",
+        const response = await generateContentWithRetry(ai, {
           contents: [{ parts: [{ text: prompt }] }]
         });
 
-        const newHtml = response.text || currentResult.htmlContent;
+        const newHtml = normalizeHtmlStructure((response.text || currentResult.htmlContent).replace(/```html|```/g, '').trim());
         
         // Update the result in the array
         updatedResults[index] = {
@@ -2398,15 +2803,51 @@ export default function App() {
         };
       };
 
-      // Process pages in parallel
-      await Promise.all(updatedResults.map((_, idx) => processPageEdit(idx)));
+      // Process pages in small paced batches
+      const EDIT_CONCURRENCY = 2;
+      for (let i = 0; i < updatedResults.length; i += EDIT_CONCURRENCY) {
+        const batchIndices = [];
+        for (let j = i; j < Math.min(i + EDIT_CONCURRENCY, updatedResults.length); j++) {
+          batchIndices.push(j);
+        }
+        await Promise.all(batchIndices.map(idx => processPageEdit(idx)));
+        if (i + EDIT_CONCURRENCY < updatedResults.length) {
+          await delay(300);
+        }
+      }
       
       setResults(updatedResults);
     } catch (err) {
       console.error(err);
-      setError('An error occurred while applying changes. Please try again.');
+      setError(formatErrorMessage(err, 'An error occurred while applying changes. Please try again.'));
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  const getBaseFileName = () => {
+    let name = customFileName.trim();
+    if (name) {
+      name = name.replace(/\.html$/i, '').replace(/\.pdf$/i, '');
+      name = name.replace(/[/\\?%*:|"<>]/g, '_');
+      return name || 'Accessible_Document';
+    }
+    const cleanOriginal = (originalFileName || 'Document').replace(/\.pdf$/i, '').replace(/\.html$/i, '').replace(/[/\\?%*:|"<>]/g, '_');
+    return `Accessible_${cleanOriginal}`;
+  };
+
+  const handleDownloadPdf = () => {
+    const baseFileName = getBaseFileName();
+    const pdfFileName = `${baseFileName}.pdf`;
+    if (originalFileBase64) {
+      const link = document.createElement('a');
+      link.href = originalFileBase64;
+      link.download = pdfFileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } else {
+      window.print();
     }
   };
 
@@ -2421,12 +2862,34 @@ export default function App() {
     const firstLine = tempDiv.innerText.trim().split('\n')[0] || 'Untitled Document';
     const docTitle = firstLine.length > 100 ? firstLine.substring(0, 100) + '...' : firstLine;
 
-    const baseFileName = customFileName.trim() 
-      ? (customFileName.endsWith('.html') ? customFileName.replace('.html', '') : customFileName)
-      : `Accessible_${originalFileName.replace('.pdf', '')}`;
-    
+    const baseFileName = getBaseFileName();
     const htmlFileName = `${baseFileName}.html`;
     const pdfFileName = `${baseFileName}.pdf`;
+
+    // Process pages HTML replacing diagram placeholders with actual edited base64 images
+    const processedPageHtmls = dataToUse.map(res => {
+      let pageHtml = res.htmlContent;
+      if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
+        res.diagrams.forEach(diag => {
+          const escapedAlt = diag.alt.replace(/"/g, '&quot;');
+          const imgHtml = `
+            <div class="inline-diagram-container" style="width: min(${diag.width}%, 100%); margin: 28px auto; text-align: center;">
+              <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; max-height: 500px; width: auto; height: auto; object-fit: contain; display: block; margin: 0 auto; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,0.1);">
+              ${diag.alt ? `
+              <div class="visual-desc" style="text-align: left; font-size: 0.9em; margin-top: 15px; padding: 15px; background-color: #f8f9fa; border-left: 4px solid #64748b; border-radius: 4px;">
+                <strong style="display: block; margin-bottom: 5px; text-transform: uppercase; font-size: 0.75em; letter-spacing: 0.05em; color: #4a5568;">Visual Description:</strong>
+                <span style="color: #2d3748; line-height: 1.5;">${diag.alt}</span>
+              </div>` : ''}
+            </div>
+          `;
+          const placeholderRegex = new RegExp('<diagram-placeholder[^>]*id="' + diag.id + '"[^>]*>(?:.*?' + '<' + '/diagram-placeholder>)?', 'g');
+          pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
+        });
+      }
+      return { pageNumber: res.pageNumber, html: pageHtml, imageBase64: res.imageBase64 };
+    });
+
+    const isContinuous = noteLayoutFormat === 'continuous';
 
     const fullHtml = `
 <!DOCTYPE html>
@@ -2449,26 +2912,23 @@ export default function App() {
     <script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js" crossorigin="anonymous"></script>
     <style>
         ${getTemplateCss(stylingOptions)}
+        ${isContinuous ? `
+        .continuous-document {
+            line-height: 1.7;
+        }
+        .continuous-document h2, .continuous-document h3 {
+            margin-top: 1.8em;
+            margin-bottom: 0.6em;
+        }
+        ` : ''}
     </style>
 </head>
 <body>
-    <aside class="sidebar" role="complementary">
-        <h2>Table of Contents</h2>
-        <nav aria-label="Page navigation">
-            <ul>
-                ${dataToUse.map(res => `
-                    <li><a href="#page-section-${res.pageNumber}">Page ${res.pageNumber}</a></li>
-                `).join('')}
-            </ul>
-        </nav>
-    </aside>
-
     <div class="main-wrapper">
         <main id="main-content" role="main">
             <header class="doc-header">
                 <div style="flex: 1;">
                     <h1 class="doc-title">${docTitle}</h1>
-                    <p style="color: #6c757d; margin-top: 10px;">Accessible transcription generated on ${new Date().toLocaleDateString()}</p>
                 </div>
                 ${originalFileBase64 ? `
                 <a href="${originalFileBase64}" download="${pdfFileName}" class="download-original-btn">
@@ -2478,86 +2938,57 @@ export default function App() {
                 ` : ''}
             </header>
 
-            ${dataToUse.map(res => {
-              let pageHtml = res.htmlContent;
-              
-              // Replace placeholders with actual edited images for the download
-              if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
-                res.diagrams.forEach(diag => {
-                  const escapedAlt = diag.alt.replace(/"/g, '&quot;');
-                  const imgHtml = `
-                    <div class="inline-diagram-container" style="width: ${diag.width}%; margin-left: auto; margin-right: auto; margin-top: 30px; margin-bottom: 30px;">
-                      <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-                      ${diag.alt ? `
-                      <div class="visual-desc" style="text-align: left; font-size: 0.9em; margin-top: 15px; padding: 15px; background-color: #f8f9fa; border-left: 5px solid #6c757d; border-radius: 4px;">
-                        <strong style="display: block; margin-bottom: 5px; text-transform: uppercase; font-size: 0.75em; letter-spacing: 0.05em; color: #4a5568;">Visual Description:</strong>
-                        <span style="color: #2d3748; line-height: 1.5;">${diag.alt}</span>
-                      </div>` : ''}
+            ${isContinuous ? `
+            <article class="continuous-document">
+                ${processedPageHtmls.map(item => `
+                    <div id="section-anchor-${item.pageNumber}" class="section-block" style="margin-bottom: 2rem;">
+                        ${conversionMode === 'side-by-side' ? `
+                        <div class="side-by-side-container">
+                            <div class="side-by-side-image">
+                                <img src="${item.imageBase64}" alt="Original handwritten section ${item.pageNumber}">
+                            </div>
+                            <div class="page-content">
+                                ${item.html}
+                            </div>
+                        </div>
+                        ` : `
+                        <div class="page-content">
+                            ${item.html}
+                        </div>
+                        `}
                     </div>
-                  `;
-                  // Use a more robust replacement that handles both self-closing and separate tags
-                  const placeholderRegex = new RegExp(`<diagram-placeholder[^>]*id="${diag.id}"[^>]*>(?:.*?<\/diagram-placeholder>)?`, 'g');
-                  pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
-                });
-              }
-
-              return `
-                <section id="page-section-${res.pageNumber}" aria-labelledby="page-title-${res.pageNumber}">
-                    <h3 id="page-title-${res.pageNumber}">Page ${res.pageNumber}</h3>
+                `).join('')}
+            </article>
+            ` : `
+            ${processedPageHtmls.map(item => `
+                <section id="section-anchor-${item.pageNumber}" aria-labelledby="page-title-${item.pageNumber}">
+                    <h3 id="page-title-${item.pageNumber}">Page ${item.pageNumber}</h3>
                     ${conversionMode === 'side-by-side' ? `
                     <div class="side-by-side-container">
-                        <div class="side-by-side-image">
-                            <img src="${res.imageBase64}" alt="Original handwritten page ${res.pageNumber}">
-                        </div>
-                        <div class="page-content">
-                            ${pageHtml}
-                        </div>
+                    <div class="side-by-side-image">
+                        <img src="${item.imageBase64}" alt="Original handwritten page ${item.pageNumber}">
+                    </div>
+                    <div class="page-content">
+                        ${item.html}
+                    </div>
                     </div>
                     ` : `
                     ${conversionMode === 'transcription' ? `
                     <figure>
-                        <img src="${res.imageBase64}" alt="Original handwritten page ${res.pageNumber}">
-                        <figcaption><strong>Original handwritten page ${res.pageNumber}</strong></figcaption>
+                        <img src="${item.imageBase64}" alt="Original handwritten page ${item.pageNumber}">
+                        <figcaption><strong>Original handwritten page ${item.pageNumber}</strong></figcaption>
                     </figure>
                     ` : ''}
                     <div class="page-content">
-                        ${pageHtml}
+                        ${item.html}
                     </div>
                     `}
-                    ${res.pageNumber < dataToUse.length ? '<hr style="margin: 60px 0; border: 0; border-top: 1px solid #eee;">' : ''}
+                    ${item.pageNumber < dataToUse.length ? '<hr style="margin: 60px 0; border: 0; border-top: 1px solid #eee;">' : ''}
                 </section>
-              `;
-            }).join('')}
+            `).join('')}
+            `}
         </main>
-        
-        <footer style="text-align: center; padding: 20px; margin-top: auto; border-top: 1px solid #dee2e6; color: #6c757d; font-size: 0.8em; background: white;">
-            <p>Generated on ${new Date().toLocaleDateString()}</p>
-        </footer>
     </div>
-
-    <script>
-        // Simple scroll spy for the sidebar
-        const sections = document.querySelectorAll('section');
-        const navLinks = document.querySelectorAll('.sidebar nav a');
-
-        window.addEventListener('scroll', () => {
-            let current = '';
-            sections.forEach(section => {
-                const sectionTop = section.offsetTop;
-                const sectionHeight = section.clientHeight;
-                if (pageYOffset >= sectionTop - 100) {
-                    current = section.getAttribute('id');
-                }
-            });
-
-            navLinks.forEach(link => {
-                link.classList.remove('active');
-                if (link.getAttribute('href').includes(current)) {
-                    link.classList.add('active');
-                }
-            });
-        });
-    </script>
 </body>
 </html>
     `.trim();
@@ -2642,14 +3073,24 @@ export default function App() {
                   setProgress({ current: 0, total: 0 });
                   setCustomFileName('');
                 }}
-                className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-6 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
+                className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-5 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
               >
                 Regenerate
+              </button>
+              <button
+                onClick={() => handleDownloadPdf()}
+                aria-label="Download original notes as PDF"
+                className="flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white px-5 py-2.5 rounded-full font-bold text-sm transition-all border border-white/15"
+                title={`Download ${getBaseFileName()}.pdf`}
+              >
+                <Download className="w-4 h-4" aria-hidden="true" />
+                Download PDF
               </button>
               <button
                 onClick={() => handleDownload(false)}
                 aria-label="Download converted HTML document"
                 className="flex items-center gap-2 bg-white text-black px-6 py-2.5 rounded-full font-bold text-sm transition-all hover:scale-105 active:scale-95 shadow-xl shadow-white/10"
+                title={`Download ${getBaseFileName()}.html`}
               >
                 <Download className="w-4 h-4" aria-hidden="true" />
                 Download HTML
@@ -2669,160 +3110,161 @@ export default function App() {
           {step === 'upload' && (
             <>
               <div className="flex flex-col items-center gap-8 mb-12">
-                <div className="flex justify-center gap-6">
-                  <button
-                    onClick={() => {
-                      setMainMode('fast');
-                      setConversionMode('inline-diagrams');
-                      setDiagramDetectionMode('auto');
-                    }}
-                    className={cn(
-                      "px-12 py-5 rounded-[32px] text-sm font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-3",
-                      mainMode === 'fast'
-                        ? "bg-emerald-400 text-black border-white shadow-[0_0_40px_rgba(52,211,153,0.3)] scale-105" 
-                        : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
-                    )}
-                  >
-                    {mainMode === 'fast' && <CheckCircle2 className="w-5 h-5" />}
-                    Default
-                  </button>
-                  <button
-                    onClick={() => setMainMode('customize')}
-                    className={cn(
-                      "px-12 py-5 rounded-[32px] text-sm font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-3",
-                      mainMode === 'customize'
-                        ? "bg-emerald-400 text-black border-white shadow-[0_0_40px_rgba(52,211,153,0.3)] scale-105" 
-                        : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
-                    )}
-                  >
-                    {mainMode === 'customize' && <CheckCircle2 className="w-5 h-5" />}
-                    Customize
-                  </button>
-                </div>
-
-                {mainMode === 'customize' ? (
-                  <div className="flex flex-col items-center gap-8 animate-in fade-in slide-in-from-top-4 duration-500 w-full">
-                    {/* Sub-mode Tabs */}
-                    <div className="flex bg-white/5 p-1 rounded-2xl border border-white/10">
-                      <button
-                        onClick={() => setCustomizeSubMode('inline')}
-                        className={cn(
-                          "px-6 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all",
-                          customizeSubMode === 'inline' ? "bg-white text-black shadow-lg" : "text-stone-500 hover:text-stone-300"
-                        )}
-                      >
-                        In-line Diagrams
-                      </button>
-                      <button
-                        onClick={() => setCustomizeSubMode('notes')}
-                        className={cn(
-                          "px-6 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all",
-                          customizeSubMode === 'notes' ? "bg-white text-black shadow-lg" : "text-stone-500 hover:text-stone-300"
-                        )}
-                      >
-                        Notes-Html
-                      </button>
-                    </div>
-
-                    <div className="flex flex-wrap justify-center gap-4">
-                      {customizeSubMode === 'inline' ? (
-                        <>
-                          <button
-                            onClick={() => {
-                              setConversionMode('inline-diagrams');
-                              setDiagramDetectionMode('auto');
-                            }}
-                            className={cn(
-                              "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
-                              conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto'
-                                ? "bg-white/20 text-white border-white/40 shadow-lg" 
-                                : "bg-white/5 text-stone-500 border-white/10 hover:bg-white/10 hover:border-white/20"
-                            )}
-                          >
-                            {(conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto') && <CheckCircle2 className="w-4 h-4" />}
-                            Auto Detection
-                          </button>
-                          <button
-                            onClick={() => {
-                              setConversionMode('inline-diagrams');
-                              setDiagramDetectionMode('manual');
-                            }}
-                            className={cn(
-                              "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
-                              conversionMode === 'inline-diagrams' && diagramDetectionMode === 'manual'
-                                ? "bg-white/20 text-white border-white/40 shadow-lg" 
-                                : "bg-white/5 text-stone-500 border-white/10 hover:bg-white/10 hover:border-white/20"
-                            )}
-                          >
-                            {(conversionMode === 'inline-diagrams' && diagramDetectionMode === 'manual') && <CheckCircle2 className="w-4 h-4" />}
-                            Manual Selection
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            onClick={() => {
-                              setConversionMode('transcription');
-                            }}
-                            className={cn(
-                              "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
-                              conversionMode === 'transcription' 
-                                ? "bg-white/20 text-white border-white/40 shadow-lg" 
-                                : "bg-white/5 text-stone-500 border-white/10 hover:bg-white/10 hover:border-white/20"
-                            )}
-                          >
-                            {conversionMode === 'transcription' && <CheckCircle2 className="w-4 h-4" />}
-                            Page by Page
-                          </button>
-                          <button
-                            onClick={() => {
-                              setConversionMode('side-by-side');
-                            }}
-                            className={cn(
-                              "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
-                              conversionMode === 'side-by-side' 
-                                ? "bg-white/20 text-white border-white/40 shadow-lg" 
-                                : "bg-white/5 text-stone-500 border-white/10 hover:bg-white/10 hover:border-white/20"
-                            )}
-                          >
-                            {conversionMode === 'side-by-side' && <CheckCircle2 className="w-4 h-4" />}
-                            Side by Side
-                          </button>
-                        </>
+                <div className="flex flex-col items-center gap-6 w-full">
+                  {/* Category Tabs: In-line Diagrams vs Notes-Html */}
+                  <div className="flex bg-white/5 p-1.5 rounded-2xl border border-white/10 shadow-lg">
+                    <button
+                      onClick={() => {
+                        setCustomizeSubMode('inline');
+                        setConversionMode('inline-diagrams');
+                      }}
+                      className={cn(
+                        "px-8 py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2",
+                        customizeSubMode === 'inline' 
+                          ? "bg-white text-black shadow-lg" 
+                          : "text-stone-400 hover:text-stone-200"
                       )}
-                    </div>
+                    >
+                      <Layers className="w-4 h-4" />
+                      In-line Diagrams
+                    </button>
+                    <button
+                      onClick={() => {
+                        setCustomizeSubMode('notes');
+                        if (conversionMode === 'inline-diagrams') {
+                          setConversionMode('transcription');
+                        }
+                      }}
+                      className={cn(
+                        "px-8 py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2",
+                        customizeSubMode === 'notes' 
+                          ? "bg-white text-black shadow-lg" 
+                          : "text-stone-400 hover:text-stone-200"
+                      )}
+                    >
+                      <FileText className="w-4 h-4" />
+                      Notes-Html
+                    </button>
                   </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-2 animate-in fade-in duration-500">
-                    <div className="flex items-center gap-2 px-4 py-2 bg-emerald-500/10 rounded-full border border-emerald-500/20">
-                      <Wand2 className="w-3 h-3 text-emerald-400" />
-                      <span className="text-[10px] text-emerald-400 font-black uppercase tracking-widest">Optimized Fast Conversion</span>
-                    </div>
+
+                  {/* Sub-mode Options */}
+                  <div className="flex flex-wrap justify-center gap-4">
+                    {customizeSubMode === 'inline' ? (
+                      <>
+                        <button
+                          onClick={() => {
+                            setConversionMode('inline-diagrams');
+                            setDiagramDetectionMode('auto');
+                          }}
+                          className={cn(
+                            "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
+                            conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto'
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                              : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
+                          )}
+                        >
+                          {(conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto') && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                          <Wand2 className="w-4 h-4" />
+                          Auto Detection
+                        </button>
+                        <button
+                          onClick={() => {
+                            setConversionMode('inline-diagrams');
+                            setDiagramDetectionMode('manual');
+                          }}
+                          className={cn(
+                            "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
+                            conversionMode === 'inline-diagrams' && diagramDetectionMode === 'manual'
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                              : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
+                          )}
+                        >
+                          {(conversionMode === 'inline-diagrams' && diagramDetectionMode === 'manual') && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                          <Sliders className="w-4 h-4" />
+                          Manual Selection
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          onClick={() => {
+                            setConversionMode('transcription');
+                          }}
+                          className={cn(
+                            "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
+                            conversionMode === 'transcription' 
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                              : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
+                          )}
+                        >
+                          {conversionMode === 'transcription' && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                          <BookOpen className="w-4 h-4" />
+                          Page by Page
+                        </button>
+                        <button
+                          onClick={() => {
+                            setConversionMode('side-by-side');
+                          }}
+                          className={cn(
+                            "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
+                            conversionMode === 'side-by-side' 
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                              : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
+                          )}
+                        >
+                          {conversionMode === 'side-by-side' && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                          <Columns className="w-4 h-4" />
+                          Side by Side
+                        </button>
+                      </>
+                    )}
                   </div>
-                )}
+
+                  {/* Output Layout Format */}
+                  <div className="flex items-center gap-3 bg-white/[0.03] px-4 py-2 rounded-2xl border border-white/10">
+                    <span className="text-[11px] font-bold text-stone-400 uppercase tracking-widest">Layout:</span>
+                    <button
+                      onClick={() => setNoteLayoutFormat('continuous')}
+                      className={cn(
+                        "flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
+                        noteLayoutFormat === 'continuous' 
+                          ? "bg-emerald-400 text-black shadow-md" 
+                          : "text-stone-400 hover:text-stone-200"
+                      )}
+                    >
+                      <ScrollText className="w-3.5 h-3.5" />
+                      Continuous Notes
+                    </button>
+                    <button
+                      onClick={() => setNoteLayoutFormat('paginated')}
+                      className={cn(
+                        "flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
+                        noteLayoutFormat === 'paginated' 
+                          ? "bg-emerald-400 text-black shadow-md" 
+                          : "text-stone-400 hover:text-stone-200"
+                      )}
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      Paginated
+                    </button>
+                  </div>
+                </div>
                 
-                <p className="text-stone-500 text-sm font-medium text-center max-w-lg italic">
-                  {mainMode === 'fast'
-                    ? "Prioritizes speed using the fastest AI model. WARNING: This mode has the highest chance of making mistakes! (Default)."
-                    : conversionMode === 'transcription' 
-                      ? "Strictly transcribes every word, formula, and symbol exactly as written in your notes, page by page, with notes followed by html. (High Accuracy)" 
-                      : conversionMode === 'side-by-side'
-                        ? "Creates a two-column layout with the original handwritten notes on the left and the accessible transcription on the right. (High Accuracy)"
-                        : diagramDetectionMode === 'auto'
-                          ? "Uses AI to automatically identify and extract diagrams to place them contextually inline with the text. (High Accuracy)"
-                          : "Manually select areas of your notes that contain diagrams to be extracted and placed inline. (Highest Accuracy)"}
+                <p className="text-stone-400 text-sm font-medium text-center max-w-lg leading-relaxed">
+                  {conversionMode === 'transcription' 
+                    ? "Strictly transcribes every word, formula, and symbol exactly as written in your notes, page by page, with full MathJax LaTeX precision and WCAG 2.2 AA accessibility." 
+                    : conversionMode === 'side-by-side'
+                      ? "Creates a two-column responsive layout with the original handwritten notes on the left and the accessible transcription on the right."
+                      : diagramDetectionMode === 'auto'
+                        ? "Uses AI vision to automatically extract full diagrams and graphs, placing them contextually inline with generated screen-reader descriptions."
+                        : "Manually mark bounding boxes for diagrams on each page to crop and place inline with full screen-reader descriptions."}
                 </p>
-                {mainMode === 'fast' && (
-                  <p className="text-red-400/60 text-[10px] uppercase font-black tracking-widest mt-2 animate-pulse">
-                    Choose a customize option for accuracy!
-                  </p>
-                )}
 
                 <button
                   onClick={() => setShowDocumentation(true)}
-                  className="text-emerald-500 hover:text-emerald-400 text-[10px] font-black uppercase tracking-widest flex items-center gap-2 transition-colors mt-2"
+                  className="text-emerald-400 hover:text-emerald-300 text-xs font-black uppercase tracking-widest flex items-center gap-2 transition-colors mt-1"
                 >
-                  <HelpCircle className="w-3 h-3" />
+                  <HelpCircle className="w-3.5 h-3.5" />
                   How it works & Best Practices
                 </button>
               </div>
@@ -2949,11 +3391,11 @@ export default function App() {
                               try {
                                 const compressed = await compressImage(
                                   preview.imageBase64, 
-                                  mainMode === 'fast' ? 1024 : 1600, 
-                                  0.5
+                                  1600, 
+                                  0.75
                                 );
                                 const imageBase64 = compressed.split(',')[1];
-                                const detections = await autoDetectDiagrams(imageBase64, mainMode);
+                                const detections = await autoDetectDiagrams(imageBase64);
                                 setManualSelections(prev => ({
                                   ...prev,
                                   [preview.pageNumber]: detections
@@ -3086,7 +3528,35 @@ export default function App() {
                         : 'Inline Diagrams (Manual)'}
                   </span>
                 </div>
-                <div className="flex bg-white/5 p-1.5 rounded-full border border-white/10" role="group" aria-label="View mode">
+
+                <div className="flex items-center gap-4">
+                  {/* Continuous vs Paginated Layout Selector */}
+                  <div className="flex bg-white/5 p-1 rounded-full border border-white/10" role="group" aria-label="Layout Format">
+                    <button
+                      onClick={() => setNoteLayoutFormat('continuous')}
+                      className={cn(
+                        "flex items-center gap-2 px-5 py-2 rounded-full text-xs font-bold uppercase tracking-widest transition-all",
+                        noteLayoutFormat === 'continuous' ? "bg-emerald-400 text-black shadow-md font-black" : "text-stone-400 hover:text-stone-200"
+                      )}
+                      title="Continuous flow notes layout"
+                    >
+                      <ScrollText className="w-3.5 h-3.5" />
+                      Continuous
+                    </button>
+                    <button
+                      onClick={() => setNoteLayoutFormat('paginated')}
+                      className={cn(
+                        "flex items-center gap-2 px-5 py-2 rounded-full text-xs font-bold uppercase tracking-widest transition-all",
+                        noteLayoutFormat === 'paginated' ? "bg-white text-black shadow-md font-black" : "text-stone-400 hover:text-stone-200"
+                      )}
+                      title="Page by page paginated layout"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      Paginated
+                    </button>
+                  </div>
+
+                  <div className="flex bg-white/5 p-1.5 rounded-full border border-white/10" role="group" aria-label="View mode">
                   <button
                     aria-pressed={viewMode === 'preview'}
                     onClick={() => setViewMode('preview')}
@@ -3119,8 +3589,9 @@ export default function App() {
                   </button>
                 </div>
               </div>
+            </div>
 
-              {/* Styling Options Toggle */}
+            {/* Styling Options Toggle */}
               <div className="flex justify-end">
                 <button
                   onClick={() => setShowStylingPanel(!showStylingPanel)}
@@ -3180,8 +3651,17 @@ export default function App() {
                       className="bg-black/40 border border-white/10 rounded-2xl px-6 py-3 text-sm focus:outline-none focus:border-emerald-500/50 transition-all min-w-[240px]"
                     />
                     <button
+                      onClick={() => handleDownloadPdf()}
+                      className="flex items-center justify-center gap-2 px-6 py-3 bg-white/10 hover:bg-white/20 text-white text-sm font-bold uppercase tracking-widest rounded-2xl border border-white/15 transition-all"
+                      title={`Download ${getBaseFileName()}.pdf`}
+                    >
+                      <Download className="w-4 h-4" />
+                      Download PDF
+                    </button>
+                    <button
                       onClick={() => handleDownload(false)}
                       className="flex items-center justify-center gap-2 px-8 py-3 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-emerald-500/20"
+                      title={`Download ${getBaseFileName()}.html`}
                     >
                       <Download className="w-4 h-4" />
                       Download HTML
@@ -3319,7 +3799,7 @@ export default function App() {
                                         </div>` : ''}
                                       </div>
                                     `;
-                                    const placeholderRegex = new RegExp(`<diagram-placeholder[^>]*id="${diag.id}"[^>]*>(?:.*?<\/diagram-placeholder>)?`, 'g');
+                                    const placeholderRegex = new RegExp('<diagram-placeholder[^>]*id="' + diag.id + '"[^>]*>(?:.*?' + '<' + '/diagram-placeholder>)?', 'g');
                                     pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
                                   });
                                 }
@@ -3378,7 +3858,7 @@ export default function App() {
                               `}</style>
                               {conversionMode === 'inline-diagrams' ? (
                                 // Render content with interactive diagram editors
-                                res.htmlContent.split(/(<diagram-placeholder[^>]*>.*?<\/diagram-placeholder>|<diagram-placeholder[^>]*\/>)/g).map((part, idx) => {
+                                res.htmlContent.split(new RegExp('(<diagram-placeholder[^>]*>.*?</diagram-placeholder>|<diagram-placeholder[^>]*/>)', 'g')).map((part, idx) => {
                                   const match = part.match(/id="([^"]+)"/);
                                   if (match) {
                                     const diagId = match[1];
@@ -3448,6 +3928,7 @@ export default function App() {
           results={results} 
           stylingOptions={stylingOptions} 
           conversionMode={conversionMode}
+          noteLayoutFormat={noteLayoutFormat}
           onClose={() => setShowFullPreview(false)} 
         />
       )}
@@ -3572,8 +4053,7 @@ export default function App() {
                             3. Preserve all MathJax and diagram placeholders.
                             4. Return ONLY the cleaned HTML.
                           `;
-                          const response = await ai.models.generateContent({
-                            model: "gemini-3-flash-preview",
+                          const response = await generateContentWithRetry(ai, {
                             contents: [{ parts: [{ text: prompt }] }]
                           });
                           if (response.text) {
