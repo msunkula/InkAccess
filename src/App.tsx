@@ -5,10 +5,7 @@
  */
 
 import React, { useState, useRef, useEffect } from 'react';
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import * as pdfjsLib from 'pdfjs-dist';
-// @ts-ignore
-import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import { 
   Upload, 
   FileText, 
@@ -48,7 +45,14 @@ import {
   AlertTriangle,
   Layers,
   Sliders,
-  Columns
+  Columns,
+  Cpu,
+  Sparkles,
+  Zap,
+  Clock,
+  Activity,
+  Split,
+  ChevronRight
 } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -59,108 +63,264 @@ declare global {
   }
 }
 
-// Initialize PDF.js worker using Vite's worker support for better compatibility in iframes
-try {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/build/pdf.worker.min.mjs',
-    import.meta.url
-  ).toString();
-} catch (e) {
-  console.error('Failed to set PDF.js worker path:', e);
-  // Fallback to CDN if local loading fails
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
+// Initialize PDF.js worker using public static asset with CDN fallback
+if (typeof window !== 'undefined') {
+  try {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
+  } catch (e) {
+    console.error('Failed to set PDF.js worker path:', e);
+    pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+  }
 }
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-const GEMINI_MODEL = "gemini-3.7-flash";
-const GEMINI_FAST_VISION_MODEL = "gemini-2.5-flash";
-const GEMINI_FALLBACK_MODEL = "gemini-2.5-pro";
-const GEMINI_TERTIARY_MODEL = "gemini-2.5-flash";
-
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const formatErrorMessage = (err: any, defaultMsg: string): string => {
   const errStr = String(err?.message || err?.status || err || '');
-  if (errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || err?.status === 429) {
-    return 'Gemini API Rate Limit / Quota reached (429). The system tried automatic retries with exponential backoff and fallback models. Please wait a moment before retrying.';
+  if (errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || errStr.includes('Quota exceeded') || err?.status === 429) {
+    const isDailyLimit = errStr.includes('limit: 20') || errStr.includes('requests per day') || errStr.includes('Free Tier') || errStr.includes('Quota exceeded');
+    
+    // Extract retry time if available (e.g., "retry in 10h26m19.805562484s")
+    const retryMatch = errStr.match(/retry in\s+([0-9hms\.]+)/i);
+    const retryTime = retryMatch ? ` Please retry in ${retryMatch[1].split('.')[0]}s.` : '';
+
+    let modelName = 'selected AI model';
+    if (errStr.includes('gemini-3.8-flash')) modelName = 'Gemini 3.8 Flash';
+    else if (errStr.includes('gemini-3.8-pro')) modelName = 'Gemini 3.8 Pro';
+    else if (errStr.includes('gemini-3.1-flash-lite')) modelName = 'Gemini 3.1 Flash Lite';
+
+    if (isDailyLimit) {
+      return `Daily Quota Exceeded for ${modelName} (Free Tier limit reached).${retryTime} Please wait for the daily quota reset or switch to Gemini 3.1 Flash Lite.`;
+    }
+    return `Gemini API Rate Limit reached (429).${retryTime} Please wait a moment before retrying, or switch to Gemini 3.1 Flash Lite.`;
   }
-  if (errStr.includes('503') || errStr.includes('Overloaded')) {
-    return 'Gemini API is temporarily overloaded (503). Please wait a moment and try again.';
+  if (errStr.includes('503') || errStr.includes('Overloaded') || errStr.includes('warming up') || errStr.includes('high demand')) {
+    return 'Gemini AI service is currently experiencing high demand or warming up. Please wait a moment and try again.';
+  }
+  if (errStr.includes('API key is not configured')) {
+    return 'Gemini API key is not configured on the server.';
+  }
+  if (err?.message && !err.message.includes('<!doctype') && !err.message.includes('<html')) {
+    return err.message;
   }
   return defaultMsg;
 };
 
+const safeJsonParse = <T,>(text: string | undefined | null, fallback: T): T => {
+  if (!text || typeof text !== 'string') return fallback;
+  const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const objMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (objMatch) {
+      try {
+        return JSON.parse(objMatch[0]);
+      } catch {}
+    }
+    const arrMatch = cleaned.match(/\[[\s\S]*\]/);
+    if (arrMatch) {
+      try {
+        return JSON.parse(arrMatch[0]);
+      } catch {}
+    }
+    return fallback;
+  }
+};
+
+let activeSelectedModel = 'gemini-3.1-flash-lite';
+
+export const setActiveSelectedModel = (model: string) => {
+  activeSelectedModel = model;
+};
+
 const generateContentWithRetry = async (
-  ai: GoogleGenAI,
-  params: any,
+  firstArg: any,
+  secondArg?: any,
   maxRetries = 4,
   initialDelayMs = 2000
-): Promise<any> => {
+): Promise<{ text: string }> => {
+  const rawParams = secondArg !== undefined ? secondArg : firstArg;
+  const params = typeof rawParams === 'object' && rawParams !== null ? { ...rawParams } : {};
+  if (!params.model) {
+    params.model = activeSelectedModel;
+  }
   let attempt = 0;
   let lastError: any = null;
-  let currentModel = params.model || GEMINI_MODEL;
-
-  const modelChain = [GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_TERTIARY_MODEL];
 
   while (attempt < maxRetries) {
     try {
-      const response = await ai.models.generateContent({
-        ...params,
-        model: currentModel
+      const res = await fetch("/api/gemini/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(params),
       });
-      return response;
-    } catch (err: any) {
-      lastError = err;
-      attempt++;
-      
-      const errStr = String(err?.message || err?.status || err || '');
-      const isRateLimit = errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || err?.status === 429;
-      const isTransient = isRateLimit || errStr.includes('503') || errStr.includes('500') || errStr.includes('Overloaded') || errStr.includes('UNAVAILABLE');
 
-      if (!isTransient || attempt >= maxRetries) {
-        // Try next fallback model in the chain
-        const currentIdx = modelChain.indexOf(currentModel);
-        if (currentIdx !== -1 && currentIdx < modelChain.length - 1) {
-          const nextModel = modelChain[currentIdx + 1];
-          try {
-            console.warn(`[Gemini API] Switching to fallback model ${nextModel}...`);
-            currentModel = nextModel;
-            const fallbackResponse = await ai.models.generateContent({
-              ...params,
-              model: nextModel
-            });
-            return fallbackResponse;
-          } catch (fallbackErr) {
-            console.error(`[Gemini API] Fallback model ${nextModel} failed:`, fallbackErr);
-            // If tertiary exists, try it
-            if (currentIdx + 1 < modelChain.length - 1) {
-              const lastResortModel = modelChain[modelChain.length - 1];
-              try {
-                const finalResponse = await ai.models.generateContent({
-                  ...params,
-                  model: lastResortModel
-                });
-                return finalResponse;
-              } catch (finalErr) {
-                console.error(`[Gemini API] Last resort model ${lastResortModel} failed:`, finalErr);
-              }
-            }
-          }
-        }
+      const text = await res.text();
+      let data: any = {};
+      try {
+        data = JSON.parse(text);
+      } catch {
+        // Body is not JSON (e.g. gateway warmup HTML page)
+        const isHtml = text.trim().startsWith("<");
+        const err: any = new Error(
+          isHtml
+            ? "Server is warming up or temporarily overloaded (received gateway response)."
+            : `Unexpected non-JSON response from server (${res.status}): ${text.slice(0, 100)}`
+        );
+        err.status = isHtml ? 503 : res.status;
+        err.isTransient = true;
         throw err;
       }
 
-      // Exponential backoff with jitter
+      if (!res.ok) {
+        const errorMsg =
+          (typeof data.error === 'string' ? data.error : JSON.stringify(data.error)) ||
+          `Server request failed with status ${res.status}`;
+        const err: any = new Error(errorMsg);
+        err.status = res.status;
+        throw err;
+      }
+
+      return { text: data.text || '' };
+    } catch (err: any) {
+      lastError = err;
+      attempt++;
+
+      const errStr = String(err?.message || err?.status || err || '');
+      const isDailyLimit = errStr.includes('limit: 20') || 
+                           errStr.includes('per day limit') || 
+                           errStr.includes('daily limit') ||
+                           errStr.includes('requests per day') || 
+                           errStr.includes('limit exceeded on Free Tier');
+
+      // Daily quota exhaustion cannot be recovered by retrying immediately; exit immediately to show UI prompt
+      if (isDailyLimit) {
+        throw err;
+      }
+
+      const isRateLimit = errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || err?.status === 429;
+      const isTransient =
+        isRateLimit ||
+        errStr.includes('503') ||
+        errStr.includes('500') ||
+        errStr.includes('Overloaded') ||
+        errStr.includes('warming up') ||
+        errStr.includes('gateway') ||
+        errStr.includes('high demand') ||
+        Boolean(err?.isTransient);
+
+      if (!isTransient || attempt >= maxRetries) {
+        throw err;
+      }
+
       const backoffTime = initialDelayMs * Math.pow(2, attempt - 1) + Math.random() * 800;
-      console.warn(`[Gemini API] Transient issue on ${currentModel} (attempt ${attempt}/${maxRetries}). Retrying in ${Math.round(backoffTime)}ms...`, err);
+      console.warn(`[Gemini API] Rate limit or transient error (attempt ${attempt}/${maxRetries}). Retrying in ${Math.round(backoffTime)}ms...`, err);
       await delay(backoffTime);
     }
   }
 
   throw lastError;
+};
+
+const streamContentWithReader = async (
+  rawPayload: any,
+  onChunk: (accumulated: string, delta: string) => void,
+  signal?: AbortSignal
+): Promise<{ text: string }> => {
+  const params = typeof rawPayload === 'object' && rawPayload !== null ? { ...rawPayload } : {};
+  if (!params.model) {
+    params.model = activeSelectedModel;
+  }
+
+  try {
+    const res = await fetch("/api/gemini/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      let errorData: any = {};
+      try { errorData = JSON.parse(text); } catch {}
+      const errMsg = errorData.error || text || `Stream error ${res.status}`;
+      const isDailyLimit = errMsg.includes('limit: 20') || 
+                           errMsg.includes('per day limit') || 
+                           errMsg.includes('daily limit') ||
+                           errMsg.includes('requests per day') || 
+                           errMsg.includes('limit exceeded on Free Tier');
+      if (isDailyLimit || res.status === 429) {
+        const err: any = new Error(errMsg);
+        err.status = res.status;
+        throw err;
+      }
+      return generateContentWithRetry(params);
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      return generateContentWithRetry(params);
+    }
+
+    const decoder = new TextDecoder();
+    let accumulated = '';
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('data: ')) continue;
+        const dataStr = trimmed.slice(6);
+        if (dataStr === '[DONE]') continue;
+
+        try {
+          const parsed = JSON.parse(dataStr);
+          if (parsed.error) {
+            throw new Error(parsed.error);
+          }
+          if (parsed.text) {
+            accumulated += parsed.text;
+            onChunk(accumulated, parsed.text);
+          }
+        } catch (parseErr: any) {
+          if (parseErr?.message && !parseErr.message.includes('Unexpected') && !parseErr.message.includes('JSON')) {
+            throw parseErr;
+          }
+        }
+      }
+    }
+
+    if (!accumulated) {
+      return generateContentWithRetry(params);
+    }
+
+    return { text: accumulated };
+  } catch (err: any) {
+    const errStr = String(err?.message || err?.status || err || '');
+    const isDailyLimit = errStr.includes('limit: 20') || 
+                         errStr.includes('per day limit') || 
+                         errStr.includes('daily limit') ||
+                         errStr.includes('requests per day') || 
+                         errStr.includes('limit exceeded on Free Tier');
+    if (isDailyLimit || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED')) {
+      throw err;
+    }
+    console.warn('[Gemini Stream] Stream failed, falling back to unary generateContentWithRetry:', err);
+    return generateContentWithRetry(params);
+  }
 };
 
 interface StylingOptions {
@@ -311,9 +471,9 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
                           <h6 className="font-bold text-white">Auto Detection</h6>
                         </div>
                         <p className="text-xs text-stone-400 leading-relaxed">
-                          Uses AI vision to scan your notes for visual elements. It automatically creates bounding boxes and extracts them, placing them contextually within the transcribed text. 
+                          Uses AI vision to identify standalone graphs, geometry, and plots. Strictly filters out margin notes, callout arrows, underlines, and teacher marks so only true visual figures are extracted, while annotations and remarks flow naturally as clean inline transcribed text.
                           <br /><br />
-                          <span className="text-emerald-400/80">Best for:</span> Standard diagrams and quick high-quality notes.
+                          <span className="text-emerald-400/80">Best for:</span> Standard diagrams and clean lecture notes.
                         </p>
                       </div>
                       <div className="p-6 bg-white/5 rounded-2xl border border-white/10 space-y-3">
@@ -673,11 +833,13 @@ const FullDocumentPreview = ({
 const ManualDiagramSelector = ({ 
   pageImage, 
   selections, 
-  onUpdate 
+  onUpdate,
+  onError
 }: { 
   pageImage: string; 
   selections: ManualSelection[]; 
   onUpdate: (selections: ManualSelection[]) => void;
+  onError?: (err: string) => void;
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -793,7 +955,7 @@ const ManualDiagramSelector = ({
 
   const [isAutoDetecting, setIsAutoDetecting] = useState(false);
 
-  const handleAutoDetectDiagrams = async () => {
+  const autoDetectDiagrams = async () => {
     if (isAutoDetecting) return;
     setIsAutoDetecting(true);
     
@@ -801,12 +963,65 @@ const ManualDiagramSelector = ({
       const canvas = canvasRef.current;
       if (!canvas) return;
       
-      const compressed = await compressImage(canvas.toDataURL('image/jpeg', 0.8), 1200, 0.70);
-      const imageBase64 = compressed.split(',')[1];
-      const newSelections = await autoDetectDiagrams(imageBase64);
-      onUpdate([...selections, ...newSelections]);
+      const imageBase64 = canvas.toDataURL('image/png').split(',')[1];
+      
+      const prompt = `
+        Identify ONLY substantial standalone diagrams, graphs, charts, geometry, and technical illustrations on this page.
+
+        STRICT EXCLUSIONS (CRITICAL):
+        - DO NOT detect handwritten annotations, margin notes, student remarks, teacher comments, or corrections.
+        - DO NOT detect underlines under words, circles around text, or curly bracket markings.
+        - DO NOT detect arrows pointing to words or sentences (callout arrows).
+        - DO NOT detect isolated formulas, equations, single letters, or page numbers.
+        - Standalone figures ONLY: coordinate plots with axes, standalone geometric sketches, flowcharts, circuits, or chemical molecules.
+
+        Return their bounding boxes in normalized coordinates [ymin, xmin, ymax, xmax] (0-1000).
+        
+        Return your response in JSON format:
+        {
+          "diagrams": [
+            { "box_2d": [ymin, xmin, ymax, xmax], "label": "diagram description" }
+          ]
+        }
+      `;
+
+      const response = await generateContentWithRetry({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: "image/png", data: imageBase64 } }
+            ]
+          }
+        ],
+        config: {
+          responseMimeType: "application/json"
+        }
+      });
+
+      const data = safeJsonParse<{ diagrams?: any[] }>(response.text, {});
+      if (data.diagrams && Array.isArray(data.diagrams)) {
+        const newSelections: ManualSelection[] = data.diagrams.map((d: any, idx: number) => {
+          const [ymin, xmin, ymax, xmax] = d.box_2d;
+          return {
+            id: `auto-${Math.random().toString(36).substr(2, 9)}`,
+            bounds: { xmin, ymin, xmax, ymax },
+            points: [
+              { x: xmin, y: ymin },
+              { x: xmax, y: ymin },
+              { x: xmax, y: ymax },
+              { x: xmin, y: ymax }
+            ],
+            alt: d.label || ''
+          };
+        });
+        onUpdate([...selections, ...newSelections]);
+      }
     } catch (err) {
       console.error('Auto-detect error:', err);
+      if (onError) {
+        onError(formatErrorMessage(err, 'Failed to auto-detect diagrams on this page.'));
+      }
     } finally {
       setIsAutoDetecting(false);
     }
@@ -1024,7 +1239,7 @@ const ManualDiagramSelector = ({
           <div className="w-px h-6 bg-white/10 mx-2" />
 
           <button 
-            onClick={handleAutoDetectDiagrams}
+            onClick={autoDetectDiagrams}
             disabled={isAutoDetecting}
             className={cn(
               "px-3 py-1.5 rounded-lg transition-all flex items-center gap-2 text-[10px] font-black uppercase tracking-widest",
@@ -1158,7 +1373,6 @@ const DiagramEditor = ({
     setIsRefining(true);
     
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
       const imageBase64 = diagram.editedBase64.split(',')[1];
       
       const prompt = `
@@ -1177,7 +1391,7 @@ const DiagramEditor = ({
         }
       `;
 
-      const response = await generateContentWithRetry(ai, {
+      const response = await generateContentWithRetry({
         contents: [
           {
             parts: [
@@ -1191,7 +1405,7 @@ const DiagramEditor = ({
         }
       });
 
-      const data = JSON.parse(response.text || '{}');
+      const data = safeJsonParse<{ refinedAlt?: string }>(response.text, {});
       if (data.refinedAlt) {
         onUpdate({ alt: data.refinedAlt });
       }
@@ -1633,21 +1847,21 @@ const checkAccessibility = (html: string): AccessibilityIssue[] => {
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, 'text/html');
 
-  // 1. Check heading hierarchy (WCAG 2.1 SC 1.3.1 Info and Relationships / SC 2.4.6 Headings and Labels)
+  // Check heading hierarchy
   const headings = Array.from(doc.querySelectorAll('h1, h2, h3, h4, h5, h6'));
-  let lastLevel = 3; // Section container is h3, so inner headings should start at h4
+  let lastLevel = 3; // Template starts at h3 for page sections, so page content should be h4+
   headings.forEach((h) => {
     const level = parseInt(h.tagName[1]);
     if (level > lastLevel + 1) {
       issues.push({
         type: 'warning',
-        message: `Heading level skipped: <${h.tagName.toLowerCase()}> follows a level ${lastLevel} context (WCAG 2.1 SC 1.3.1).`
+        message: `Heading level skipped: ${h.tagName} follows a level ${lastLevel} context.`
       });
     }
     lastLevel = level;
   });
 
-  // 2. Check for visual descriptions / alt text on diagrams (WCAG 2.1 SC 1.1.1 Non-text Content)
+  // Check for visual descriptions if diagrams are mentioned
   const text = doc.body.textContent?.toLowerCase() || '';
   const hasDiagramKeywords = ['diagram', 'graph', 'chart', 'figure', 'illustration', 'sketch', 'drawing'].some(kw => text.includes(kw));
   const hasVisualDesc = doc.querySelector('.visual-desc') !== null;
@@ -1656,50 +1870,27 @@ const checkAccessibility = (html: string): AccessibilityIssue[] => {
   if (hasDiagramKeywords && !hasVisualDesc && !hasPlaceholders) {
     issues.push({
       type: 'warning',
-      message: 'Diagram or figure mentioned in text without an accessible description or placeholder (WCAG 2.1 SC 1.1.1).'
+      message: 'Diagram keywords detected but no .visual-desc container or diagram placeholder found for accessibility.'
     });
   }
 
-  // 3. Check for alt text on all image elements (WCAG 2.1 SC 1.1.1)
+  // Check for alt text on any images in the content
   const images = doc.querySelectorAll('img');
   images.forEach((img) => {
-    if (!img.getAttribute('alt')?.trim()) {
+    if (!img.alt) {
       issues.push({
         type: 'error',
-        message: 'Image found in content without descriptive alt text (WCAG 2.1 SC 1.1.1).'
+        message: 'Image found in content without alt text.'
       });
     }
   });
 
-  // 4. Check diagram placeholders for missing alt text
-  const placeholders = doc.querySelectorAll('diagram-placeholder');
-  placeholders.forEach((pl) => {
-    if (!pl.getAttribute('alt')?.trim() && !pl.textContent?.trim()) {
-      issues.push({
-        type: 'error',
-        message: 'Diagram placeholder lacks an alt description (WCAG 2.1 SC 1.1.1).'
-      });
-    }
-  });
-
-  // 5. Check table accessibility (WCAG 2.1 SC 1.3.1 - Tables need headers)
-  const tables = doc.querySelectorAll('table');
-  tables.forEach((table) => {
-    const ths = table.querySelectorAll('th');
-    if (ths.length === 0) {
-      issues.push({
-        type: 'warning',
-        message: 'Table lacks <th> header cells. Use <th> with scope="col" for WCAG 2.1 compliance.'
-      });
-    }
-  });
-
-  // 6. Check for MathJax delimiters
+  // Check for MathJax delimiters
   const hasMath = text.includes('\\(') || text.includes('\\[') || text.includes('$');
   if (hasMath && !text.includes('\\(') && !text.includes('\\[') && text.includes('$')) {
     issues.push({
       type: 'error',
-      message: 'Single dollar sign ($) detected for math. Use \\( and \\[ for assistive MathJax rendering.'
+      message: 'Single dollar sign ($) detected for math. Use \\( and \\[ for better accessibility.'
     });
   }
 
@@ -1737,12 +1928,12 @@ const normalizeHtmlStructure = (html: string): string => {
   const doc = parser.parseFromString(`<body>${html}</body>`, 'text/html');
   const body = doc.body;
 
-  // 1. Convert any h3 inside page content to h4 to keep outer section h3 clean and page hierarchy uniform
-  body.querySelectorAll('h3').forEach(h3 => {
+  // 1. Convert any h1, h2, h3 inside page content to h4 to keep outer section headings clean and notes hierarchy uniform
+  body.querySelectorAll('h1, h2, h3').forEach(h => {
     const h4 = doc.createElement('h4');
-    h4.innerHTML = h3.innerHTML;
-    if (h3.id) h4.id = h3.id;
-    h3.parentNode?.replaceChild(h4, h3);
+    h4.innerHTML = h.innerHTML;
+    if (h.id) h4.id = h.id;
+    h.parentNode?.replaceChild(h4, h);
   });
 
   // 2. Remove box containers (.definition, .theorem, .example, .important, .warning, .solution, .steps, .page-content)
@@ -1759,40 +1950,80 @@ const normalizeHtmlStructure = (html: string): string => {
     });
   });
 
-  // 3. Fix fragmented numbers where the question/section number is stranded in a <p> immediately before an <h4> or <h5>
+  // 3. Promote bold pseudo-headings and numbered paragraph titles into real semantic headings <h4> or <h5>
+  // Patterns like:
+  // - <p><strong>1. Introduction</strong></p> -> <h4>1. Introduction</h4>
+  // - <p><b>Q2: Solve for x</b></p> -> <h4>Q2: Solve for x</h4>
+  // - <p><strong>Theorem 2.1: ...</strong></p> -> <h4>Theorem 2.1: ...</h4>
+  // - <p><strong>Step 1: ...</strong></p> -> <h5>Step 1: ...</h5>
+  // - <p><strong>(a) Algebraic Method</strong></p> -> <h5>(a) Algebraic Method</h5>
+  const majorHeadingPattern = /^(\d+[\.\)]|\(?\d+\)?|Q\d+[\.\:]?|Question\s*\d+[\.\:]?|Problem\s*\d+[\.\:]?|Theorem\s*[\d\.]*[\.\:]?|Definition\s*[\d\.]*[\.\:]?|Lemma\s*[\d\.]*[\.\:]?|Proposition\s*[\d\.]*[\.\:]?|Example\s*\d+[\.\:]?|Exercise\s*\d+[\.\:]?|Part\s+[A-Z\d]+[\.\:]?|Section\s*[\d\.]+[\.\:]?|[I|V|X]+\.|\([I|V|X]+\))/i;
+  const subHeadingPattern = /^(\([a-z]\)|[a-z]\)|[a-z]\.|\([i|v|x]+\)|Case\s*\d+[\.\:]?|Step\s*\d+[\.\:]?|Method\s*[\d\w]+[\.\:]?|Option\s*[\d\w]+[\.\:]?)/i;
+
+  body.querySelectorAll('p').forEach(p => {
+    const trimmedText = p.textContent?.trim() || '';
+    if (!trimmedText) return;
+
+    // Check if the <p> consists of a single <strong>/<b> child
+    const isSingleStrong = p.children.length === 1 && (p.children[0].tagName === 'STRONG' || p.children[0].tagName === 'B');
+    const firstChildText = isSingleStrong ? p.children[0].textContent?.trim() || '' : '';
+
+    if (isSingleStrong && firstChildText.length > 0 && firstChildText.length < 150) {
+      if (majorHeadingPattern.test(firstChildText)) {
+        const h4 = doc.createElement('h4');
+        h4.innerHTML = p.children[0].innerHTML;
+        p.parentNode?.replaceChild(h4, p);
+        return;
+      } else if (subHeadingPattern.test(firstChildText)) {
+        const h5 = doc.createElement('h5');
+        h5.innerHTML = p.children[0].innerHTML;
+        p.parentNode?.replaceChild(h5, p);
+        return;
+      }
+    }
+
+    // Check if whole paragraph is a short standalone numbered heading line (e.g. "24. What is Cauchyness good for?")
+    if (trimmedText.length < 120 && !trimmedText.includes('\n')) {
+      if (majorHeadingPattern.test(trimmedText) && !trimmedText.endsWith('.') && !trimmedText.includes(' if ') && !trimmedText.includes(' because ')) {
+        const h4 = doc.createElement('h4');
+        h4.innerHTML = p.innerHTML;
+        p.parentNode?.replaceChild(h4, p);
+        return;
+      } else if (subHeadingPattern.test(trimmedText) && trimmedText.length < 80) {
+        const h5 = doc.createElement('h5');
+        h5.innerHTML = p.innerHTML;
+        p.parentNode?.replaceChild(h5, p);
+        return;
+      }
+    }
+  });
+
+  // 4. Fix fragmented numbers where the question/section number is stranded in a <p> immediately before an <h4> or <h5>
   // e.g. <p>24.</p><h4>What is Cauchyness good for?</h4> => <h4>24. What is Cauchyness good for?</h4>
+  // e.g. <p>(a)</p><h5>Method 1</h5> => <h5>(a) Method 1</h5>
+  // e.g. <p>1.</p><p>First sentence</p> => <p><strong>1.</strong> First sentence</p>
   const children = Array.from(body.children);
   for (let i = 0; i < children.length - 1; i++) {
     const current = children[i];
     const next = children[i + 1];
-    if (current.tagName.toLowerCase() === 'p' && (next.tagName.toLowerCase() === 'h4' || next.tagName.toLowerCase() === 'h5')) {
+    if (current && current.parentNode && current.tagName.toLowerCase() === 'p') {
       const pText = current.textContent?.trim() || '';
-      if (/^(\d+[\.\)]|\(?\d+\)?|Q\d+[\.\)]?|Question\s*\d+[\.\:]?|Problem\s*\d+[\.\:]?|Ex\s*\d+[\.\:]?|Example\s*\d+[\.\:]?|Theorem\s*[\d\.]+[\.\:]?|\([a-z]\)|\([ivx]+\))$/i.test(pText)) {
-        next.innerHTML = `${pText} ${next.innerHTML}`.replace(/\s+/g, ' ');
-        current.remove();
+      const isStandaloneNumber = /^(\d+[\.\)]|\(?\d+\)?|Q\d+[\.\:]?|Question\s*\d+[\.\:]?|Problem\s*\d+[\.\:]?|Theorem\s*\d+[\.\:]?|Part\s+[A-Z\d]+[\.\:]?|\([a-z]\)|[a-z]\)|\([i|v|x]+\)|Case\s*\d+[\.\:]?|Step\s*\d+[\.\:]?)$/i.test(pText);
+      
+      if (isStandaloneNumber) {
+        if (next && (next.tagName.toLowerCase() === 'h4' || next.tagName.toLowerCase() === 'h5' || next.tagName.toLowerCase() === 'h6')) {
+          const nextText = next.textContent?.trim() || '';
+          if (!nextText.startsWith(pText)) {
+            next.innerHTML = `${pText} ${next.innerHTML}`.replace(/\s+/g, ' ');
+          }
+          current.remove();
+        } else if (next && next.tagName.toLowerCase() === 'p') {
+          next.innerHTML = `<strong>${pText}</strong> ${next.innerHTML}`.replace(/\s+/g, ' ');
+          current.remove();
+        }
       }
     }
   }
-
-  // 4. Ensure table elements have proper accessible markup (WCAG 2.1)
-  body.querySelectorAll('table').forEach(table => {
-    const firstRow = table.querySelector('tr');
-    if (firstRow && table.querySelectorAll('th').length === 0) {
-      // Convert first row cells to th
-      firstRow.querySelectorAll('td').forEach(td => {
-        const th = doc.createElement('th');
-        th.innerHTML = td.innerHTML;
-        th.setAttribute('scope', 'col');
-        td.parentNode?.replaceChild(th, td);
-      });
-    } else {
-      table.querySelectorAll('th').forEach(th => {
-        if (!th.getAttribute('scope')) {
-          th.setAttribute('scope', 'col');
-        }
-      });
-    }
-  });
 
   // 5. Wrap any bare text nodes in <p>
   Array.from(body.childNodes).forEach(node => {
@@ -1803,46 +2034,40 @@ const normalizeHtmlStructure = (html: string): string => {
     }
   });
 
-  let resultHtml = body.innerHTML;
-
-  // 6. Fast regex normalization for single-dollar math ($...$ -> \(...\)) if not currency
-  resultHtml = resultHtml.replace(/\$(?!\d+\b|\s)(.+?)(?<!\s)\$/g, (match, formula) => {
-    // Only convert if it contains math operators, symbols, or variable expressions
-    if (/[\\_+^=<>{}a-zA-Z]/.test(formula)) {
-      return `\\( ${formula} \\)`;
-    }
-    return match;
-  });
-
-  return resultHtml;
+  return body.innerHTML;
 };
 
 const runWcagCleanup = async (html: string, pageNumber: number): Promise<string> => {
-  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
   const prompt = `
-    You are an accessibility and document structure expert specializing in WCAG 2.1 Level AA compliance.
+    You are an accessibility and document structure expert specializing in WCAG 2.2 Level AA compliance for handwritten academic notes.
     
-    TASK: Clean up the following HTML transcription of handwritten lecture notes to ensure full WCAG 2.1 AA compliance, uniform template structure, and clean presentation without boxes.
+    TASK: Clean up the following HTML transcription of handwritten lecture notes to ensure full WCAG 2.2 AA compliance, preserve all numbering and headings, and maintain a clean semantic notes structure without boxes.
     
     CURRENT HTML (Page ${pageNumber}):
     ${html}
     
     CRITICAL RULES:
-    1. NEVER DROP NUMBERINGS OR HEADINGS:
-       - Preserve every question number, problem number, roman numeral, and lettered item (e.g. 1., 2., (a), (b), (i), (ii), Step 1:, Theorem 1.1, Example 2:).
-       - Ensure all main numbered questions, topics, and section titles use <h4> (e.g. <h4>1. Title</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>).
-       - NEVER use <h3> inside page content (reserve for page titles).
-       - Sub-headings should use <h5> (e.g. <h5>Step 1: Base Case</h5>).
-       - Never separate a number from its title (e.g. fix <p>24.</p><h4>Title</h4> into <h4>24. Title</h4>).
-    2. NO BOXES OR CALLOUT CONTAINERS:
+    1. PRESERVE ALL NUMBERINGS & HEADINGS (DO NOT MISS OR DROP ANY NUMBER):
+       - Maintain all numbered questions, section numbers, theorem numbers, exercise numbers, and list markers (e.g. 1., 2., 24., Q1., Question 3, (a), (b), (i), (ii), Case 1, Step 1).
+       - Never drop numbers or convert numbered headings into generic unnumbered paragraphs.
+    2. UNIFORM SEMANTIC HEADING STRUCTURE:
+       - Ensure all primary numbered questions, main topics, and major section titles use <h4> with their numbers intact (e.g. <h4>1. Title</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>, <h4>Theorem 2.1: Bolzano-Weierstrass</h4>).
+       - NEVER use <h3> inside page content (h3 is reserved for the outer page divider).
+       - Sub-headings, sub-methods, cases, or step headings MUST use <h5> (e.g. <h5>(a) Algebraic Method</h5>, <h5>Case 1: When \\( x \\ge 0 \\)</h5>, <h5>Step 1: Base Case</h5>).
+       - NEVER split a number into a <p> tag before an <h4> (e.g. fix <p>24.</p><h4>Title</h4> into <h4>24. Title</h4>).
+    3. NO BOXES OR CALLOUT CONTAINERS:
        - Remove all colored callout containers (<div class="definition">, <div class="theorem">, <div class="example">, <div class="important">, <div class="warning">, <div class="solution">, <div class="steps">).
-       - Unwrap their content into clean standard semantic HTML: <h4>, <h5>, <p>, <ul>, <ol>, <table>.
-    3. WCAG 2.1 TABLE & LIST SEMANTICS:
-       - Use <table> with <thead> and <th scope="col"> for tables.
-       - Use <ol><li>...</li></ol> for ordered lists and <ul><li>...</li></ul> for bullet lists.
-       - Ensure every block of explanatory text is enclosed in a <p> tag.
-    4. MATH DELIMITERS: Ensure all math uses MathJax \\( inline \\) and \\[ display \\]. NEVER use single or double dollar signs.
-    5. PRESERVE DIAGRAMS & ALTS: Do NOT remove or modify <diagram-placeholder> tags. Ensure their 'id' and 'alt' attributes remain intact with descriptive text.
+       - Unwrap their content into clean standard semantic HTML: <h4>, <h5>, <h6>, <p>, <ul>, <ol>, <table>.
+       - Use inline bold labeling for definitions/notes/solutions: <p><strong>Definition 1:</strong> ...</p>, <p><strong>Solution:</strong> ...</p>.
+    4. ORDERED & UNORDERED LISTS:
+       - For sequential steps, algorithms, or numbered points, use <ol><li>...</li></ol>.
+       - For bullet points, use <ul><li>...</li></ul>.
+    5. PARAGRAPH WRAPPING: Ensure every block of explanatory text is enclosed in a <p> tag.
+    6. MATH DELIMITERS: Ensure all math uses MathJax \\( inline \\) and \\[ display \\]. NEVER use single or double dollar signs.
+    7. PRESERVE DIAGRAMS: Do NOT remove or modify <diagram-placeholder> tags. Ensure their 'id' and 'alt' attributes remain intact.
+    8. UNBOXED NOTES & REMARKS:
+       - Ensure annotations, notes, and margin remarks flow naturally as standard <p> text with bold labels (e.g. <p><strong>Note:</strong> ...</p>).
+       - Do NOT use <aside> or arbitrary callout boxes.
     
     INSTRUCTIONS:
     - Return ONLY the cleaned HTML.
@@ -1850,8 +2075,7 @@ const runWcagCleanup = async (html: string, pageNumber: number): Promise<string>
   `;
   
   try {
-    const response = await generateContentWithRetry(ai, {
-      model: GEMINI_MODEL,
+    const response = await generateContentWithRetry({
       contents: [{ parts: [{ text: prompt }] }]
     });
     const result = (response.text || '').replace(/```html|```/g, '').trim();
@@ -1863,14 +2087,16 @@ const runWcagCleanup = async (html: string, pageNumber: number): Promise<string>
 };
 
 const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[]> => {
-  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
   const prompt = `
     Analyze this handwritten lecture notes page and identify ONLY substantial standalone diagrams, graphs, illustrations, or figures.
 
     EXCLUSION RULES (CRITICAL):
+    - DO NOT detect handwritten annotations, margin notes, student remarks, teacher remarks, corrections, stamps, or student marginalia.
+    - DO NOT detect handwriting or handwritten text callouts as diagrams.
+    - DO NOT detect arrows pointing to text words, pointer arrows, underlines under sentences, bracket markings around formulas, or circles drawn around text.
     - DO NOT detect small inline arrows (e.g. ->, =>, ↑, ↓), minus signs, fraction bars, underlines, or isolated math symbols.
     - DO NOT detect bullet points, single letters, page numbers, simple boxed words, or individual math equations.
-    - DO NOT detect text annotations, superscript/subscript markings, or simple formula labels as separate diagrams.
+    - If something consists of handwritten words, teacher comments, or corrections to existing text, it is an ANNOTATION and MUST be completely ignored during diagram detection.
 
     INCLUSION RULES:
     - Complete coordinate graphs with axes, data curves, and labels.
@@ -1881,15 +2107,14 @@ const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[
 
     GROUPING MANDATE:
     - If a visual element contains multiple connected parts (e.g. arrows connecting nodes in a flowchart, or a diagram with a caption/title), encompass the ENTIRE visual assembly in ONE single bounding box [ymin, xmin, ymax, xmax].
-    - NEVER crop individual arrows or individual nodes of a diagram separately.
+    - NEVER crop individual arrows, margin text, or individual words of an annotation.
 
     Return ONLY a JSON array of objects with 'box_2d' property in normalized coordinates (0-1000).
     Example: [{"box_2d": [100, 200, 300, 400]}]
   `;
   
   try {
-    const response = await generateContentWithRetry(ai, {
-      model: GEMINI_FAST_VISION_MODEL,
+    const response = await generateContentWithRetry({
       contents: [
         {
           parts: [
@@ -1899,31 +2124,15 @@ const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[
         }
       ],
       config: {
-        responseMimeType: "application/json",
-        temperature: 0.1
+        responseMimeType: "application/json"
       }
     });
-    
-    let data = [];
-    try {
-      data = JSON.parse(response.text || '[]');
-    } catch (e) {
-      console.error('JSON parse error:', e);
-      const match = response.text?.match(/\[\s*\{.*\}\s*\]/s);
-      if (match) {
-        try {
-          data = JSON.parse(match[0]);
-        } catch (e2) {
-          console.error('Second attempt JSON parse error:', e2);
-        }
-      }
-    }
-    
+    let data = safeJsonParse<any[]>(response.text, []);
     if (!Array.isArray(data)) data = [];
 
-    // Filter out micro-crops (small arrows, minus signs, single symbols)
-    const MIN_DIMENSION = 35; // ~3.5% of page width/height
-    const MIN_AREA = 2000; // ~0.2% total page area
+    // Filter out micro-crops and thin line annotations (e.g. underlines, margin brackets, pointer arrows)
+    const MIN_DIMENSION = 40; // ~4.0% of page width/height
+    const MIN_AREA = 2500; // ~0.25% total page area
 
     const validBoxes = data.filter((item: any) => {
       if (!item.box_2d || !Array.isArray(item.box_2d) || item.box_2d.length < 4) return false;
@@ -1932,11 +2141,16 @@ const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[
       const width = Math.abs(xmax - xmin);
       const area = height * width;
 
-      // Must meet minimum height/width or area
+      // Must meet minimum height/width and area
       if (height < MIN_DIMENSION && width < MIN_DIMENSION) return false;
       if (area < MIN_AREA) return false;
-      // Filter out thin lines (e.g. underlines or standalone arrows)
-      if (height < 20 || width < 20) return false;
+      
+      // Filter out thin lines (e.g. underlines, strikethroughs, or margin bracket bars)
+      if (height < 25 || width < 25) return false;
+      
+      // Filter out extreme aspect ratios typical of sentence underlines or margin lines
+      const aspectRatio = width / Math.max(1, height);
+      if (aspectRatio > 8 || aspectRatio < 0.12) return false;
 
       return true;
     }).map((item: any) => item.box_2d as number[]);
@@ -1980,7 +2194,7 @@ const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[
     }));
   } catch (err) {
     console.error('Auto-detect error:', err);
-    return [];
+    throw err;
   }
 };
 
@@ -2074,37 +2288,59 @@ const getTemplateCss = (options: StylingOptions) => `
     }
     h4 { 
         color: #1e293b; 
-        border-left: 3px solid var(--primary-color);
-        padding-left: 12px;
-        margin-top: 28px;
-        margin-bottom: 12px;
-        font-size: 1.2em;
+        border-left: 4px solid var(--primary-color);
+        padding-left: 14px;
+        margin-top: 30px;
+        margin-bottom: 14px;
+        font-size: 1.22em;
         font-weight: 700;
-        line-height: 1.4;
+        line-height: 1.45;
     }
     h5 { 
         color: #334155; 
-        font-size: 1.05em;
+        border-left: 2px solid #94a3b8;
+        padding-left: 10px;
+        font-size: 1.08em;
         font-weight: 600;
-        margin-top: 20px;
+        margin-top: 22px;
+        margin-bottom: 10px;
+        line-height: 1.4;
+    }
+    h6 {
+        color: #475569;
+        font-size: 1em;
+        font-weight: 600;
+        font-style: italic;
+        margin-top: 16px;
         margin-bottom: 8px;
     }
     
     p {
-        margin: 10px 0;
-        line-height: 1.65;
+        margin: 12px 0;
+        line-height: 1.7;
         color: #334155;
     }
 
     ul, ol {
-        margin: 10px 0 10px 24px;
+        margin: 12px 0 12px 28px;
         padding: 0;
         color: #334155;
-        line-height: 1.65;
+        line-height: 1.7;
     }
 
     li {
+        margin-bottom: 8px;
+        padding-left: 4px;
+    }
+
+    ol ol, ul ol {
+        list-style-type: lower-alpha;
+        margin-top: 6px;
         margin-bottom: 6px;
+    }
+
+    ol ol ol, ul ol ol {
+        list-style-type: lower-roman;
     }
 
     blockquote {
@@ -2137,20 +2373,13 @@ const getTemplateCss = (options: StylingOptions) => `
     .side-by-side-image {
         position: sticky;
         top: 20px;
-        text-align: center;
-        max-width: 100%;
     }
 
     .side-by-side-image img {
-        max-width: 100%;
-        max-height: 75vh;
-        width: auto;
+        width: 100%;
         height: auto;
-        object-fit: contain;
         border-radius: 8px;
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-        display: block;
-        margin: 0 auto;
     }
 
     @media (max-width: 768px) {
@@ -2165,45 +2394,18 @@ const getTemplateCss = (options: StylingOptions) => `
     
     .visual-desc {
         background-color: #f8fafc;
-        padding: 14px 18px;
-        border-left: 4px solid #64748b;
+        padding: 12px 16px;
+        border-left: 3px solid #64748b;
         font-style: italic;
-        margin: 18px 0;
-        border-radius: 0 6px 6px 0;
-        font-size: 0.92em;
-        color: #334155;
-        line-height: 1.6;
-    }
-
-    .inline-diagram-container {
-        margin: 32px auto;
-        text-align: center;
-        max-width: 100%;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-    }
-    .inline-diagram-container img {
-        display: block;
-        margin: 0 auto;
-        border-radius: 8px;
-        box-shadow: 0 4px 14px rgba(0,0,0,0.08);
-        border: 1px solid #e2e8f0;
-        max-width: 100%;
-        max-height: 500px;
-        width: auto;
-        height: auto;
-        object-fit: contain;
-    }
-    .inline-diagram-caption {
-        margin-top: 12px;
+        margin: 16px 0;
+        border-radius: 0 4px 4px 0;
         font-size: 0.9em;
         color: #475569;
-        font-style: italic;
-        font-weight: 500;
-        line-height: 1.5;
-        max-width: 680px;
     }
+
+    .inline-diagram-container { margin: 35px 0; text-align: center; }
+    .inline-diagram-container img { display: block; margin: 0 auto; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); border: 1px solid #e2e8f0; max-width: 100%; height: auto; }
+    .inline-diagram-caption { margin-top: 10px; font-size: 0.88em; color: #64748b; font-style: italic; font-weight: 500; }
     
     .page-content {
         background-color: white;
@@ -2213,29 +2415,22 @@ const getTemplateCss = (options: StylingOptions) => `
     }
 
     figure {
-        margin: 24px auto;
+        margin: 20px 0;
         text-align: center;
-        max-width: 100%;
     }
 
     figure img {
-        border: 1px solid #cbd5e1;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+        border: 2px solid #dee2e6;
+        box-shadow: 0 4px 6px rgba(0,0,0,0.1);
         max-width: 100%;
-        max-height: 520px;
-        width: auto;
         height: auto;
-        object-fit: contain;
-        border-radius: 6px;
-        display: block;
-        margin: 0 auto;
+        border-radius: 4px;
     }
 
     figcaption {
         margin-top: 10px;
         font-size: 0.9em;
-        color: #64748b;
-        font-style: italic;
+        color: #6c757d;
     }
 
     hr {
@@ -2247,30 +2442,66 @@ const getTemplateCss = (options: StylingOptions) => `
     table {
         border-collapse: collapse;
         width: 100%;
-        margin: 20px 0;
-        font-size: 0.95em;
-    }
-    caption {
-        font-weight: 700;
-        color: #1e293b;
-        margin-bottom: 8px;
-        text-align: left;
-        font-size: 1em;
+        margin: 15px 0;
     }
     th, td {
-        border: 1px solid #cbd5e1;
-        padding: 12px 16px;
+        border: 1px solid #dee2e6;
+        padding: 12px;
         text-align: left;
     }
     th {
-        background-color: #f1f5f9;
-        color: #0f172a;
-        font-weight: 700;
+        background-color: #e9ecef;
+        font-weight: bold;
     }
     tr:nth-child(even) {
-        background-color: #f8fafc;
+        background-color: #f8f9fa;
     }
 `;
+
+const LiveStreamingPreview = ({
+  html,
+  isComplete
+}: {
+  html: string;
+  isComplete: boolean;
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!containerRef.current) return;
+    const timer = setTimeout(() => {
+      // @ts-ignore
+      if (window.MathJax && window.MathJax.typesetPromise && containerRef.current) {
+        // @ts-ignore
+        window.MathJax.typesetPromise([containerRef.current]).catch(() => {});
+      }
+    }, 250);
+
+    return () => clearTimeout(timer);
+  }, [html]);
+
+  const sanitized = html.replace(/```html|```/g, '').trim();
+
+  return (
+    <div className="relative font-sans text-stone-200 text-sm leading-relaxed space-y-3">
+      {sanitized ? (
+        <div 
+          ref={containerRef}
+          dangerouslySetInnerHTML={{ __html: sanitized }}
+          className="prose prose-invert max-w-none text-stone-200 [&_h4]:text-lg [&_h4]:font-black [&_h4]:text-emerald-400 [&_h4]:mt-4 [&_h4]:mb-2 [&_h5]:text-sm [&_h5]:font-bold [&_h5]:text-stone-300 [&_h5]:mt-3 [&_h5]:mb-1 [&_p]:text-stone-300 [&_p]:mb-2.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:text-stone-300 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-white/10 [&_th]:p-2 [&_td]:border [&_td]:border-white/10 [&_td]:p-2"
+        />
+      ) : (
+        <div className="flex items-center gap-3 text-stone-400 italic py-12 justify-center">
+          <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+          <span>Awaiting first stream tokens...</span>
+        </div>
+      )}
+      {!isComplete && sanitized && (
+        <span className="inline-block w-2.5 h-4 bg-emerald-400 animate-pulse ml-1 align-middle rounded-sm shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+      )}
+    </div>
+  );
+};
 
 export default function App() {
   const [isProcessing, setIsProcessing] = useState(false);
@@ -2308,7 +2539,47 @@ export default function App() {
     fontSize: '16px',
   });
   const [modalViewMode, setModalViewMode] = useState<'editor' | 'preview' | 'split'>('split');
+  const [isGeminiLive, setIsGeminiLive] = useState<boolean>(true);
+  const [selectedModel, setSelectedModel] = useState<string>('gemini-3.1-flash-lite');
+  const [speedPreset, setSpeedPreset] = useState<'turbo' | 'quality'>('turbo');
+  const [streamingTexts, setStreamingTexts] = useState<Record<number, string>>({});
+  const [activeStreamingPage, setActiveStreamingPage] = useState<number>(1);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [processingStreamTab, setProcessingStreamTab] = useState<'rendered' | 'raw'>('rendered');
   const modalPreviewRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setActiveSelectedModel(selectedModel);
+  }, [selectedModel]);
+
+  useEffect(() => {
+    let timer: any = null;
+    if (isProcessing) {
+      timer = setInterval(() => {
+        setElapsedSeconds(prev => prev + 1);
+      }, 1000);
+    } else {
+      if (timer) clearInterval(timer);
+    }
+    return () => {
+      if (timer) clearInterval(timer);
+    };
+  }, [isProcessing]);
+
+  useEffect(() => {
+    fetch('/api/gemini/status')
+      .then(async (res) => {
+        if (!res.ok) return { live: false };
+        const text = await res.text();
+        return safeJsonParse<{ live?: boolean }>(text, { live: false });
+      })
+      .then((data) => {
+        setIsGeminiLive(Boolean(data?.live));
+      })
+      .catch(() => {
+        setIsGeminiLive(false);
+      });
+  }, []);
 
   const renderMathInModal = () => {
     // @ts-ignore
@@ -2333,15 +2604,15 @@ export default function App() {
     const newManualSelections: Record<number, ManualSelection[]> = { ...manualSelections };
     
     try {
-      const CONCURRENCY_LIMIT = 4;
+      const CONCURRENCY_LIMIT = 2;
       let completedCount = 0;
 
       const detectSinglePage = async (preview: PagePreview) => {
-        // Fast, compact image compression for high-speed coordinate detection
+        // Compress image for detection to optimize speed and precision
         const compressed = await compressImage(
           preview.imageBase64, 
-          1200, 
-          0.70
+          1600, 
+          0.75
         );
         const imageBase64 = compressed.split(',')[1];
         
@@ -2355,7 +2626,7 @@ export default function App() {
         const batch = activePreviews.slice(i, i + CONCURRENCY_LIMIT);
         await Promise.all(batch.map(preview => detectSinglePage(preview)));
         if (i + CONCURRENCY_LIMIT < activePreviews.length) {
-          await delay(100); // Minimal pacing delay
+          await delay(350); // Pacing delay to avoid rate limit spikes
         }
       }
 
@@ -2364,7 +2635,7 @@ export default function App() {
     } catch (err) {
       console.error(err);
       setError(formatErrorMessage(err, 'Auto-detection failed. Please try manual selection.'));
-      return {};
+      throw err;
     } finally {
       setIsProcessing(false);
     }
@@ -2454,7 +2725,14 @@ export default function App() {
 
     try {
       const arrayBuffer = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      let pdf;
+      try {
+        pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      } catch (workerErr) {
+        console.warn('Primary PDF worker initialization failed, attempting fallback worker:', workerErr);
+        pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+        pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      }
       const totalPages = pdf.numPages;
       setProgress({ current: 0, total: totalPages });
 
@@ -2482,8 +2760,13 @@ export default function App() {
       
       if (conversionMode === 'inline-diagrams') {
         if (diagramDetectionMode === 'auto') {
-          const selections = await handleAutoDetectAll(pagePreviews);
-          await startConversion(selections, pagePreviews);
+          try {
+            const selections = await handleAutoDetectAll(pagePreviews);
+            await startConversion(selections, pagePreviews);
+          } catch (autoErr) {
+            console.warn('Auto-detection error, remaining on select step:', autoErr);
+            setStep('select');
+          }
         } else {
           setStep('select');
         }
@@ -2508,49 +2791,49 @@ export default function App() {
     setProcessingPhase('converting');
     setError(null);
     setResults([]);
+    setStreamingTexts({});
+    setElapsedSeconds(0);
+    if (activePreviews[0]) {
+      setActiveStreamingPage(activePreviews[0].pageNumber);
+    }
 
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
       let completedCount = 0;
       const totalPages = activePreviews.length;
       setProgress({ current: 0, total: totalPages });
 
-      const CONCURRENCY_LIMIT = 3;
+      const CONCURRENCY_LIMIT = speedPreset === 'turbo' 
+        ? (selectedModel === 'gemini-3.1-flash-lite' ? 3 : 2)
+        : 2;
+
       const processSinglePage = async (preview: PagePreview) => {
         const i = preview.pageNumber;
         const selections = (providedSelections || manualSelections)[i] || [];
         
         // 4. Intelligent Caching check
-        const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selections.length}`;
+        const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selections.length}_${speedPreset}`;
         if (resultCache.has(cacheKey)) {
           const cached = resultCache.get(cacheKey)!;
+          setStreamingTexts(prev => ({ ...prev, [i]: cached.htmlContent }));
           setResults(prev => [...prev, cached].sort((a, b) => a.pageNumber - b.pageNumber));
           completedCount++;
           setProgress({ current: completedCount, total: totalPages });
           return;
         }
 
-        // 1. Client-Side Image Compression (Crisp yet efficient for multimodal transcription)
+        // 1. Client-Side Image Compression (1200px in Turbo for max speed, 1600px in Quality)
+        const maxWidth = speedPreset === 'turbo' ? 1200 : 1600;
+        const quality = speedPreset === 'turbo' ? 0.80 : 0.85;
         const compressedBase64Full = await compressImage(
           preview.imageBase64, 
-          1500, 
-          0.80
+          maxWidth, 
+          quality
         );
         const imageBase64 = compressedBase64Full.split(',')[1];
 
         const transcriptionPrompt = `
-          Convert the attached handwritten lecture notes page into a WCAG 2.1 Level AA compliant, clean, semantic HTML document chunk.
+          Convert the attached handwritten lecture notes page into a WCAG 2.2 Level AA compliant, clean, semantic HTML document chunk.
           
-          CRITICAL PRESERVATION OF NUMBERINGS & HEADINGS (DO NOT MISS OR DROP ANY):
-          - Transcribe ALL item numbers, question numbers, roman numerals, letters, steps, and section indicators EXACTLY as written (e.g. 1., 2., 3., (a), (b), (i), (ii), Step 1:, Problem 1:, Q1:, Example 2:, Theorem 3.1:).
-          - NEVER omit, skip, or re-number any items.
-          - ALL main question titles, topic headings, problem titles, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>Problem 3: Finding Supremum</h4>, <h4>24. What is Cauchyness good for?</h4>).
-          - NEVER use <h3> inside the page content (reserved for page title).
-          - NEVER separate a number from its heading text (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS output <h4>24. Title</h4>).
-          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Step 1: Compute derivative</h5>, <h5>Sequential Option:</h5>).
-          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
-          - For ordered lists of items, use semantic <ol><li>...</li></ol>. For bulleted items, use <ul><li>...</li></ul>.
-
           CRITICAL ACCURACY & CONTENT MANDATE:
           - Transcribe every word, formula, and symbol exactly as written.
           - Do NOT summarize, omit, rephrase, or add information that is not in the image.
@@ -2562,8 +2845,13 @@ export default function App() {
           - All content MUST flow naturally using standard, unboxed semantic HTML tags: <h4>, <h5>, <p>, <ul>, <ol>, <li>, <blockquote>, <table>, <code>.
           - If a note is a definition, theorem, example, solution, or remark, present it as clean text with inline bold labeling (e.g. <p><strong>Definition:</strong> [text]</p>, <p><strong>Theorem [Name]:</strong> [statement]</p>, <p><strong>Example:</strong> [text]</p>).
 
-          TABLE & DATA ACCESSIBILITY (WCAG 2.1):
-          - If tabular data is present, format it using standard <table>, <caption>, <thead>, and <th scope="col"> elements for full accessibility.
+          STRICT UNIFORM TEMPLATE & HEADING STRUCTURE (CONSISTENCY ACROSS ALL PAGES):
+          - ALL numbered questions, primary topic titles, theorem headings, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>).
+          - NEVER use <h3> inside the page content.
+          - NEVER separate a number from its title (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS write <h4>24. Title</h4>).
+          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Sequential Option:</h5>, <h5>\\( \\epsilon - \\delta \\) Option:</h5>).
+          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
+          - For lists of items, use <ul><li>...</li></ul> or <ol><li>...</li></ol>.
 
           MATH RENDERING (EXTREMELY IMPORTANT):
           - Use proper MathJax delimiters: \\( inline math \\) and \\[ display math \\].
@@ -2574,22 +2862,19 @@ export default function App() {
           VISUAL DESCRIPTIONS:
           - For any diagram, graph, or illustration where inline diagram crop is not used, provide a detailed description inside <div class="visual-desc"><strong>Visual Description:</strong> ...</div>.
 
+          ANNOTATIONS & MARGIN NOTES (NATURAL UNBOXED FLOW):
+          - If the notes contain handwritten annotations, margin comments, instructor remarks, student additions, or corrections:
+            * Transcribe them naturally as inline text within standard <p> paragraphs.
+            * Use bold inline labeling to clearly denote the note type (e.g. <p><strong>Note:</strong> [text]</p>, <p><strong>Margin Note:</strong> [text]</p>, <p><strong>Correction:</strong> [text]</p>, <p><strong>Instructor Remark:</strong> [text]</p>).
+            * NEVER wrap notes in <aside> or colored callout containers.
+            * Flow them naturally where they appear in the original notes.
+
           Return ONLY the clean HTML chunk. Do not include markdown code fences (\`\`\`html) or wrapper <div class="page-content">.
         `;
 
         const inlineDiagramsPrompt = `
-          Convert the attached handwritten lecture notes page into a clean, WCAG 2.1 Level AA compliant semantic HTML document chunk with INLINE DIAGRAMS.
+          Convert the attached handwritten lecture notes page into a clean, WCAG 2.2 Level AA compliant semantic HTML document chunk with INLINE DIAGRAMS.
           
-          CRITICAL PRESERVATION OF NUMBERINGS & HEADINGS (DO NOT MISS OR DROP ANY):
-          - Transcribe ALL item numbers, question numbers, roman numerals, letters, steps, and section indicators EXACTLY as written (e.g. 1., 2., 3., (a), (b), (i), (ii), Step 1:, Problem 1:, Q1:, Example 2:, Theorem 3.1:).
-          - NEVER omit, skip, or re-number any items.
-          - ALL main question titles, topic headings, problem titles, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>Problem 3: Finding Supremum</h4>, <h4>24. What is Cauchyness good for?</h4>).
-          - NEVER use <h3> inside the page content (reserved for page title).
-          - NEVER separate a number from its heading text (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS output <h4>24. Title</h4>).
-          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Step 1: Compute derivative</h5>, <h5>Sequential Option:</h5>).
-          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
-          - For ordered lists of items, use semantic <ol><li>...</li></ol>. For bulleted items, use <ul><li>...</li></ul>.
-
           CRITICAL ACCURACY & CONTENT MANDATE:
           - Transcribe every word, formula, and symbol exactly as written.
           - Do NOT summarize, omit, rephrase, or add information that is not in the image.
@@ -2601,8 +2886,13 @@ export default function App() {
           - All content MUST flow naturally using standard, unboxed semantic HTML tags: <h4>, <h5>, <p>, <ul>, <ol>, <li>, <blockquote>, <table>, <code>.
           - If a note is a definition, theorem, example, solution, or remark, present it as clean text with inline bold labeling (e.g. <p><strong>Definition:</strong> [text]</p>, <p><strong>Theorem [Name]:</strong> [statement]</p>, <p><strong>Example:</strong> [text]</p>).
 
-          TABLE & DATA ACCESSIBILITY (WCAG 2.1):
-          - If tabular data is present, format it using standard <table>, <caption>, <thead>, and <th scope="col"> elements for full accessibility.
+          STRICT UNIFORM TEMPLATE & HEADING STRUCTURE (CONSISTENCY ACROSS ALL PAGES):
+          - ALL numbered questions, primary topic titles, theorem headings, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>).
+          - NEVER use <h3> inside the page content.
+          - NEVER separate a number from its title (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS write <h4>24. Title</h4>).
+          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Sequential Option:</h5>, <h5>\\( \\epsilon - \\delta \\) Option:</h5>).
+          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
+          - For lists of items, use <ul><li>...</li></ul> or <ol><li>...</li></ol>.
 
           MATH RENDERING (EXTREMELY IMPORTANT):
           - Use proper MathJax delimiters: \\( inline math \\) and \\[ display math \\].
@@ -2610,9 +2900,20 @@ export default function App() {
           - If a formula is on its own line in the notes, use \\[ ... \\].
           - Ensure all mathematical symbols, sub/superscripts, integrals, Greek letters, and equations are captured with 100% LaTeX precision.
 
+          ANNOTATIONS & MARGIN NOTES (NATURAL UNBOXED FLOW):
+          - If the notes contain handwritten annotations, margin comments, instructor remarks, student additions, or corrections:
+            * Transcribe them naturally as inline text within standard <p> paragraphs.
+            * Use bold inline labeling to clearly denote the note type (e.g. <p><strong>Note:</strong> [text]</p>, <p><strong>Margin Note:</strong> [text]</p>, <p><strong>Correction:</strong> [text]</p>, <p><strong>Instructor Remark:</strong> [text]</p>).
+            * NEVER wrap notes in <aside> or colored callout containers.
+            * Flow them naturally where they appear in the original notes.
+
           DIAGRAM PLACEMENT (MANDATORY): 
           I have manually identified ${selections.length} diagrams on this page at the following normalized coordinates [ymin, xmin, ymax, xmax] (0-1000):
           ${selections.map((s, idx) => `diag-${idx}: [${s.bounds.ymin}, ${s.bounds.xmin}, ${s.bounds.ymax}, ${s.bounds.xmax}] ${s.alt ? `(User Provided Alt: ${s.alt})` : ''}`).join('\n')}
+
+          DIAGRAMS VS ANNOTATIONS MANDATE:
+          - Only crop and place <diagram-placeholder> for the identified diagrams (graphs, plots, sketches, flowcharts).
+          - Handwritten text, margin notes, callout arrows, and instructor remarks are ANNOTATIONS, NOT diagrams, and MUST be transcribed as standard inline text.
 
           In the HTML output, you MUST place a special tag <diagram-placeholder id="diag-N" ymin="Y1" xmin="X1" ymax="Y2" xmax="X2" alt="Detailed description of the diagram"></diagram-placeholder> exactly where each diagram appears in the notes.
           Use the IDs provided (diag-0, diag-1, etc.) and the coordinates I gave you.
@@ -2628,7 +2929,7 @@ export default function App() {
 
         const prompt = (conversionMode === 'transcription' || conversionMode === 'side-by-side') ? transcriptionPrompt : inlineDiagramsPrompt;
 
-        const response = await generateContentWithRetry(ai, {
+        const response = await streamContentWithReader({
           contents: [
             {
               parts: [
@@ -2637,6 +2938,11 @@ export default function App() {
               ]
             }
           ]
+        }, (accumulated) => {
+          setStreamingTexts(prev => ({
+            ...prev,
+            [i]: accumulated
+          }));
         });
 
         let cleanedHtml = (response.text || '').replace(/```html|```/g, '').trim();
@@ -2708,14 +3014,18 @@ export default function App() {
           cleanedHtml = doc.body.innerHTML;
         }
 
-        // 3. Instant High-Speed WCAG Normalization & Cleanup
-        cleanedHtml = normalizeHtmlStructure(cleanedHtml);
-        
-        // Only run secondary LLM cleanup if the structure is severely incomplete or empty
-        if (!cleanedHtml || cleanedHtml.trim().length < 20) {
-          cleanedHtml = await runWcagCleanup(cleanedHtml, i);
-          cleanedHtml = normalizeHtmlStructure(cleanedHtml);
+        // 3. Concurrent WCAG Cleanup & Normalization
+        // In Turbo mode, skip the redundant 2nd pass because the single-pass prompt enforces WCAG AA
+        // and normalizeHtmlStructure repairs tag hierarchy instantaneously.
+        if (speedPreset === 'quality') {
+          const issues = checkAccessibility(cleanedHtml);
+          if (issues.length > 0) {
+            setProcessingPhase('cleaning');
+            cleanedHtml = await runWcagCleanup(cleanedHtml, i);
+            setProcessingPhase('converting');
+          }
         }
+        cleanedHtml = normalizeHtmlStructure(cleanedHtml);
 
         const accessibilityIssues = checkAccessibility(cleanedHtml);
         
@@ -2727,8 +3037,9 @@ export default function App() {
           diagrams
         };
 
-        // 4. Update Cache
+        // 4. Update Cache & Streaming Text
         resultCache.set(cacheKey, result);
+        setStreamingTexts(prev => ({ ...prev, [i]: cleanedHtml }));
 
         // 2. Streaming Results (Incremental UI)
         setResults(prev => [...prev, result].sort((a, b) => a.pageNumber - b.pageNumber));
@@ -2740,7 +3051,7 @@ export default function App() {
         const batch = activePreviews.slice(i, i + CONCURRENCY_LIMIT);
         await Promise.all(batch.map(p => processSinglePage(p)));
         if (i + CONCURRENCY_LIMIT < activePreviews.length) {
-          await delay(150); // Minimal pacing delay
+          await delay(350); // Pacing delay to avoid rate limit spikes
         }
       }
 
@@ -2761,7 +3072,6 @@ export default function App() {
     setError(null);
 
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
       const updatedResults = [...results];
       
       // Process each page's HTML content with the user's request
@@ -2774,7 +3084,7 @@ export default function App() {
         }
 
         const prompt = `
-          You are an expert academic editor specializing in clean HTML and WCAG 2.2 AA accessibility. Below is an HTML chunk transcribed from handwritten lecture notes.
+          You are an expert academic editor specializing in clean semantic HTML and WCAG 2.2 AA accessibility for handwritten lecture notes.
           
           USER REQUEST: "${userRequest}"
           
@@ -2782,15 +3092,21 @@ export default function App() {
           ${currentResult.htmlContent}
           
           INSTRUCTIONS:
-          1. Apply the user's request precisely.
-          2. NO BOXES: Never wrap content in colored box containers (<div class="definition">, <div class="theorem">, <div class="example">, etc.). Use clean semantic HTML tags (<h4>, <h5>, <p>, <ul>, <ol>, <table>).
-          3. UNIFORM HEADING STRUCTURE: Use <h4> for all primary numbered questions/topics/sections (e.g. <h4>24. What is Cauchyness good for?</h4>), never separate numbers into a <p> tag before <h4>, and use <h5> for sub-headings.
-          4. DO NOT remove or modify any <diagram-placeholder> tags unless specifically requested.
-          5. Preserve all MathJax formatting (\\( inline \\) and \\[ display \\]).
-          6. Return ONLY the updated HTML content. Do not include markdown code blocks.
+          1. Apply the user's request precisely while preserving the overall notes structure.
+          2. PRESERVE ALL NUMBERINGS & HEADINGS: Never drop question numbers, section numbers, theorem indices, or list numbers (e.g. 1., 2., 24., Q1., (a), Step 1, Case 1).
+          3. UNIFORM HEADING HIERARCHY:
+             - Use <h4> with numbers for all primary topics, theorems, and questions (e.g. <h4>24. What is Cauchyness good for?</h4>, <h4>Theorem 2.1: ...</h4>).
+             - NEVER use <h3> inside page content.
+             - NEVER separate numbers into a <p> tag before <h4> (e.g. avoid <p>24.</p><h4>Title</h4>).
+             - Use <h5> for sub-headings, sub-methods, cases, or step headers (e.g. <h5>(a) Algebraic Solution</h5>, <h5>Case 1: ...</h5>).
+          4. NO BOXES: Never wrap content in colored box containers (<div class="definition">, <div class="theorem">, <div class="example">, etc.). Use clean semantic HTML tags (<h4>, <h5>, <h6>, <p>, <ul>, <ol>, <table>).
+          5. PRESERVE DIAGRAMS: DO NOT remove or modify any <diagram-placeholder> tags unless specifically requested.
+          6. MATHJAX PRECISION: Preserve all MathJax formatting (\\( inline \\) and \\[ display \\]).
+          7. UNBOXED NOTES: Ensure annotations, notes, and remarks flow naturally as standard <p> text with bold labels without <aside> or callout containers.
+          8. Return ONLY the updated HTML content. Do not include markdown code blocks.
         `;
 
-        const response = await generateContentWithRetry(ai, {
+        const response = await generateContentWithRetry({
           contents: [{ parts: [{ text: prompt }] }]
         });
 
@@ -2825,32 +3141,6 @@ export default function App() {
     }
   };
 
-  const getBaseFileName = () => {
-    let name = customFileName.trim();
-    if (name) {
-      name = name.replace(/\.html$/i, '').replace(/\.pdf$/i, '');
-      name = name.replace(/[/\\?%*:|"<>]/g, '_');
-      return name || 'Accessible_Document';
-    }
-    const cleanOriginal = (originalFileName || 'Document').replace(/\.pdf$/i, '').replace(/\.html$/i, '').replace(/[/\\?%*:|"<>]/g, '_');
-    return `Accessible_${cleanOriginal}`;
-  };
-
-  const handleDownloadPdf = () => {
-    const baseFileName = getBaseFileName();
-    const pdfFileName = `${baseFileName}.pdf`;
-    if (originalFileBase64) {
-      const link = document.createElement('a');
-      link.href = originalFileBase64;
-      link.download = pdfFileName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-    } else {
-      window.print();
-    }
-  };
-
   const handleDownload = (autoOpen = false, currentResults?: PageResult[]) => {
     const dataToUse = currentResults || results;
     if (dataToUse.length === 0) return;
@@ -2862,7 +3152,15 @@ export default function App() {
     const firstLine = tempDiv.innerText.trim().split('\n')[0] || 'Untitled Document';
     const docTitle = firstLine.length > 100 ? firstLine.substring(0, 100) + '...' : firstLine;
 
-    const baseFileName = getBaseFileName();
+    // Derive base filename without extension
+    let baseFileName = customFileName.trim();
+    if (baseFileName) {
+      baseFileName = baseFileName.replace(/\.(html|pdf)$/i, '');
+    } else {
+      const cleanOriginal = originalFileName.replace(/\.pdf$/i, '').trim();
+      baseFileName = `Accessible_${cleanOriginal || 'Document'}`;
+    }
+    
     const htmlFileName = `${baseFileName}.html`;
     const pdfFileName = `${baseFileName}.pdf`;
 
@@ -2873,10 +3171,10 @@ export default function App() {
         res.diagrams.forEach(diag => {
           const escapedAlt = diag.alt.replace(/"/g, '&quot;');
           const imgHtml = `
-            <div class="inline-diagram-container" style="width: min(${diag.width}%, 100%); margin: 28px auto; text-align: center;">
-              <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; max-height: 500px; width: auto; height: auto; object-fit: contain; display: block; margin: 0 auto; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,0.1);">
+            <div class="inline-diagram-container" style="width: ${diag.width}%; margin-left: auto; margin-right: auto; margin-top: 30px; margin-bottom: 30px;">
+              <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
               ${diag.alt ? `
-              <div class="visual-desc" style="text-align: left; font-size: 0.9em; margin-top: 15px; padding: 15px; background-color: #f8f9fa; border-left: 4px solid #64748b; border-radius: 4px;">
+              <div class="visual-desc" style="text-align: left; font-size: 0.9em; margin-top: 15px; padding: 15px; background-color: #f8f9fa; border-left: 5px solid #6c757d; border-radius: 4px;">
                 <strong style="display: block; margin-bottom: 5px; text-transform: uppercase; font-size: 0.75em; letter-spacing: 0.05em; color: #4a5568;">Visual Description:</strong>
                 <span style="color: #2d3748; line-height: 1.5;">${diag.alt}</span>
               </div>` : ''}
@@ -2931,9 +3229,9 @@ export default function App() {
                     <h1 class="doc-title">${docTitle}</h1>
                 </div>
                 ${originalFileBase64 ? `
-                <a href="${originalFileBase64}" download="${pdfFileName}" class="download-original-btn">
+                <a href="${originalFileBase64}" download="${pdfFileName}" id="download-original-pdf-link" class="download-original-btn" title="Download Original PDF">
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                    Original Notes
+                    Original PDF
                 </a>
                 ` : ''}
             </header>
@@ -2989,6 +3287,23 @@ export default function App() {
             `}
         </main>
     </div>
+    <script>
+        // Ensure PDF download matches the exact HTML filename even if renamed locally
+        (function() {
+            try {
+                var path = window.location.pathname || '';
+                var fileName = path.substring(path.lastIndexOf('/') + 1);
+                if (fileName && fileName.indexOf('.html') !== -1) {
+                    var base = fileName.replace(/\\.html$/i, '');
+                    var pdfLink = document.getElementById('download-original-pdf-link');
+                    if (pdfLink && base) {
+                        pdfLink.setAttribute('download', base + '.pdf');
+                        pdfLink.setAttribute('title', 'Download Original PDF');
+                    }
+                }
+            } catch (e) {}
+        })();
+    </script>
 </body>
 </html>
     `.trim();
@@ -3029,9 +3344,15 @@ export default function App() {
                 <p className="text-[10px] text-stone-400 font-bold uppercase tracking-[0.2em]">Accessible HTML Generator</p>
                 <span className="text-[8px] text-emerald-500 font-black px-1.5 py-0.5 bg-emerald-500/10 rounded border border-emerald-500/20 ml-1">v2.5.0</span>
                 <div className="flex items-center gap-1.5 ml-2 bg-white/5 px-2 py-0.5 rounded-full border border-white/10">
-                  <div className={cn("w-1.5 h-1.5 rounded-full animate-pulse", process.env.GEMINI_API_KEY ? "bg-emerald-500" : "bg-red-500")} />
+                  <div className={cn("w-1.5 h-1.5 rounded-full animate-pulse", isGeminiLive ? "bg-emerald-500" : "bg-red-500")} />
                   <span className="text-[8px] text-stone-300 font-black uppercase tracking-tighter">
-                    {process.env.GEMINI_API_KEY ? "Live" : "Offline"}
+                    {isGeminiLive ? "Live" : "Offline"}
+                  </span>
+                </div>
+                <div className="hidden sm:flex items-center gap-1.5 ml-1 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
+                  <Cpu className="w-2.5 h-2.5 text-emerald-400" />
+                  <span className="text-[8px] text-emerald-300 font-bold uppercase tracking-tight">
+                    {selectedModel === 'gemini-3.1-flash-lite' ? '3.1 Flash Lite' : selectedModel === 'gemini-3.8-flash' ? '3.8 Flash' : '3.8 Pro'}
                   </span>
                 </div>
                 <span className="text-[8px] text-stone-500 font-bold uppercase tracking-widest ml-2 border-l border-white/10 pl-2">
@@ -3073,24 +3394,14 @@ export default function App() {
                   setProgress({ current: 0, total: 0 });
                   setCustomFileName('');
                 }}
-                className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-5 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
+                className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-6 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
               >
                 Regenerate
-              </button>
-              <button
-                onClick={() => handleDownloadPdf()}
-                aria-label="Download original notes as PDF"
-                className="flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white px-5 py-2.5 rounded-full font-bold text-sm transition-all border border-white/15"
-                title={`Download ${getBaseFileName()}.pdf`}
-              >
-                <Download className="w-4 h-4" aria-hidden="true" />
-                Download PDF
               </button>
               <button
                 onClick={() => handleDownload(false)}
                 aria-label="Download converted HTML document"
                 className="flex items-center gap-2 bg-white text-black px-6 py-2.5 rounded-full font-bold text-sm transition-all hover:scale-105 active:scale-95 shadow-xl shadow-white/10"
-                title={`Download ${getBaseFileName()}.html`}
               >
                 <Download className="w-4 h-4" aria-hidden="true" />
                 Download HTML
@@ -3248,6 +3559,134 @@ export default function App() {
                       Paginated
                     </button>
                   </div>
+
+                  {/* AI Model Selector */}
+                  <div className="flex flex-col items-center gap-3 w-full max-w-2xl mt-1">
+                    <div className="flex items-center gap-2">
+                      <Cpu className="w-4 h-4 text-emerald-400" />
+                      <span className="text-[11px] font-black uppercase tracking-[0.2em] text-stone-300">
+                        Choose Model Before Starting
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedModel('gemini-3.1-flash-lite')}
+                        className={cn(
+                          "flex flex-col items-start p-4 rounded-2xl transition-all border text-left cursor-pointer",
+                          selectedModel === 'gemini-3.1-flash-lite'
+                            ? "bg-emerald-500/15 border-emerald-400/60 shadow-[0_0_20px_rgba(52,211,153,0.15)] ring-1 ring-emerald-400/30"
+                            : "bg-white/5 border-white/10 text-stone-400 hover:text-stone-200 hover:bg-white/[0.08]"
+                        )}
+                      >
+                        <div className="flex items-center justify-between w-full mb-1">
+                          <span className="font-bold text-xs text-white">3.1 Flash Lite</span>
+                          {selectedModel === 'gemini-3.1-flash-lite' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                        </div>
+                        <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wider">Fastest • Recommended</span>
+                        <p className="text-[10px] text-stone-400 mt-1 leading-snug">
+                          High speed, high throughput, and optimal for clean lecture notes.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setSelectedModel('gemini-3.8-flash')}
+                        className={cn(
+                          "flex flex-col items-start p-4 rounded-2xl transition-all border text-left cursor-pointer",
+                          selectedModel === 'gemini-3.8-flash'
+                            ? "bg-emerald-500/15 border-emerald-400/60 shadow-[0_0_20px_rgba(52,211,153,0.15)] ring-1 ring-emerald-400/30"
+                            : "bg-white/5 border-white/10 text-stone-400 hover:text-stone-200 hover:bg-white/[0.08]"
+                        )}
+                      >
+                        <div className="flex items-center justify-between w-full mb-1">
+                          <span className="font-bold text-xs text-white">3.8 Flash</span>
+                          {selectedModel === 'gemini-3.8-flash' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                        </div>
+                        <span className="text-[10px] font-bold text-indigo-400 uppercase tracking-wider">Balanced Precision</span>
+                        <p className="text-[10px] text-stone-400 mt-1 leading-snug">
+                          Enhanced vision & multimodal reasoning for intricate handwriting.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setSelectedModel('gemini-3.8-pro')}
+                        className={cn(
+                          "flex flex-col items-start p-4 rounded-2xl transition-all border text-left cursor-pointer",
+                          selectedModel === 'gemini-3.8-pro'
+                            ? "bg-emerald-500/15 border-emerald-400/60 shadow-[0_0_20px_rgba(52,211,153,0.15)] ring-1 ring-emerald-400/30"
+                            : "bg-white/5 border-white/10 text-stone-400 hover:text-stone-200 hover:bg-white/[0.08]"
+                        )}
+                      >
+                        <div className="flex items-center justify-between w-full mb-1">
+                          <span className="font-bold text-xs text-white">3.8 Pro</span>
+                          {selectedModel === 'gemini-3.8-pro' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                        </div>
+                        <span className="text-[10px] font-bold text-purple-400 uppercase tracking-wider">In-Depth Reasoning</span>
+                        <p className="text-[10px] text-stone-400 mt-1 leading-snug">
+                          Complex mathematical proofs, dense STEM notation & layout.
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Transcription Speed Preset Selector */}
+                  <div className="flex flex-col items-center gap-2.5 w-full max-w-2xl mt-1">
+                    <div className="flex items-center gap-2">
+                      <Zap className="w-4 h-4 text-amber-400 fill-amber-400" />
+                      <span className="text-[11px] font-black uppercase tracking-[0.2em] text-stone-300">
+                        Transcription Speed Preset
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full">
+                      <button
+                        type="button"
+                        onClick={() => setSpeedPreset('turbo')}
+                        className={cn(
+                          "flex flex-col items-start p-4 rounded-2xl transition-all border text-left cursor-pointer",
+                          speedPreset === 'turbo'
+                            ? "bg-amber-500/15 border-amber-400/60 shadow-[0_0_20px_rgba(251,191,36,0.15)] ring-1 ring-amber-400/30"
+                            : "bg-white/5 border-white/10 text-stone-400 hover:text-stone-200 hover:bg-white/[0.08]"
+                        )}
+                      >
+                        <div className="flex items-center justify-between w-full mb-1">
+                          <span className="font-bold text-xs text-white flex items-center gap-1.5">
+                            <Zap className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+                            Turbo Mode (Fast Streaming)
+                          </span>
+                          {speedPreset === 'turbo' && <CheckCircle2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                        </div>
+                        <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider">3–4x Faster • Single-Pass</span>
+                        <p className="text-[10px] text-stone-400 mt-1 leading-snug">
+                          Real-time token streaming with single-pass WCAG AA generation and higher concurrency.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setSpeedPreset('quality')}
+                        className={cn(
+                          "flex flex-col items-start p-4 rounded-2xl transition-all border text-left cursor-pointer",
+                          speedPreset === 'quality'
+                            ? "bg-emerald-500/15 border-emerald-400/60 shadow-[0_0_20px_rgba(52,211,153,0.15)] ring-1 ring-emerald-400/30"
+                            : "bg-white/5 border-white/10 text-stone-400 hover:text-stone-200 hover:bg-white/[0.08]"
+                        )}
+                      >
+                        <div className="flex items-center justify-between w-full mb-1">
+                          <span className="font-bold text-xs text-white flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                            Quality Mode (Dual-Pass)
+                          </span>
+                          {speedPreset === 'quality' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                        </div>
+                        <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wider">Dual-Pass • Deep Audit</span>
+                        <p className="text-[10px] text-stone-400 mt-1 leading-snug">
+                          Initial streaming transcription followed by a second-pass accessibility validation check.
+                        </p>
+                      </button>
+                    </div>
+                  </div>
                 </div>
                 
                 <p className="text-stone-400 text-sm font-medium text-center max-w-lg leading-relaxed">
@@ -3402,6 +3841,7 @@ export default function App() {
                                 }));
                               } catch (err) {
                                 console.error(err);
+                                setError(formatErrorMessage(err, 'Failed to auto-detect diagrams on this page.'));
                               } finally {
                                 setIsProcessing(false);
                               }
@@ -3430,6 +3870,7 @@ export default function App() {
                             [preview.pageNumber]: newSelections
                           }));
                         }}
+                        onError={(err) => setError(err)}
                       />
                     ) : (
                       <div className="relative aspect-[3/4] overflow-hidden rounded-2xl border border-white/10">
@@ -3455,40 +3896,312 @@ export default function App() {
           )}
 
           {step === 'processing' && (
-            <div className="bg-white/5 rounded-[40px] p-16 flex flex-col items-center justify-center border border-white/10" aria-live="polite">
-              <div className="relative w-32 h-32 mb-8">
-                <Loader2 className={`w-32 h-32 ${isCleaningUp ? 'text-amber-500' : 'text-emerald-500'} animate-spin`} aria-hidden="true" />
-                <div className="absolute inset-0 flex items-center justify-center text-xl font-black text-white">
-                  {progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0}%
+            <div className="space-y-6" aria-live="polite">
+              {processingPhase === 'reading' && previews.length === 0 ? (
+                <div className="bg-white/5 rounded-[40px] p-16 flex flex-col items-center justify-center border border-white/10 text-center">
+                  <div className="relative w-28 h-28 mb-6">
+                    <Loader2 className="w-28 h-28 text-emerald-500 animate-spin" aria-hidden="true" />
+                    <div className="absolute inset-0 flex items-center justify-center text-lg font-black text-white">
+                      {progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0}%
+                    </div>
+                  </div>
+                  <h3 className="text-2xl font-bold mb-2">Reading & Rendering PDF Pages...</h3>
+                  <p className="text-stone-400 font-medium text-sm">
+                    {progress.total > 0 ? `Rasterizing Page ${progress.current} of ${progress.total}` : 'Parsing PDF document structure...'}
+                  </p>
                 </div>
-              </div>
-              
-              <div className="w-full max-w-md h-2 bg-white/5 rounded-full overflow-hidden mb-8">
-                <div 
-                  className={cn(
-                    "h-full transition-all duration-500 ease-out",
-                    isCleaningUp ? "bg-amber-500" : "bg-emerald-500"
-                  )}
-                  style={{ width: `${progress.total > 0 ? (progress.current / progress.total) * 100 : 0}%` }}
-                />
-              </div>
+              ) : (
+                <div className="bg-white/5 rounded-[36px] p-6 lg:p-8 border border-white/10 space-y-6 backdrop-blur-xl">
+                  {/* Studio Top Control & Metrics Bar */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-white/10">
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <div className={cn(
+                        "flex items-center gap-2 px-3.5 py-1.5 rounded-full border",
+                        error
+                          ? "bg-red-500/10 border-red-500/30 text-red-300"
+                          : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                      )}>
+                        <span className={cn(
+                          "w-2 h-2 rounded-full",
+                          error ? "bg-red-400" : "bg-emerald-400 animate-ping"
+                        )} />
+                        <span className="text-xs font-black uppercase tracking-wider">
+                          {error ? 'Pipeline Paused' : 'Live Transcription Studio'}
+                        </span>
+                      </div>
 
-              <h3 className="text-2xl font-bold mb-2">
-                {processingPhase === 'reading' && 'Reading PDF Document...'}
-                {processingPhase === 'detecting' && 'AI Detecting Diagrams...'}
-                {processingPhase === 'converting' && 'Analyzing Ink & Transcribing...'}
-                {processingPhase === 'cleaning' && 'Ensuring WCAG Compliance...'}
-              </h3>
-              <p className="text-stone-500 font-medium text-lg">
-                {processingPhase === 'reading' && `Extracting Page ${progress.current} of ${progress.total}`}
-                {processingPhase === 'detecting' && `Scanning Page ${progress.current} of ${progress.total}`}
-                {processingPhase === 'converting' && `Transcribing Page ${progress.current} of ${progress.total}`}
-                {processingPhase === 'cleaning' && `Optimizing Page ${progress.current}`}
-              </p>
-              {processingPhase === 'cleaning' && (
-                <p className="text-amber-500/60 text-xs font-black uppercase tracking-[0.2em] mt-4 animate-pulse">
-                  WCAG 2.2 Level AA Audit in Progress
-                </p>
+                      <div className={cn(
+                        "flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-black uppercase tracking-wider border",
+                        speedPreset === 'turbo'
+                          ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
+                          : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                      )}>
+                        <Zap className="w-3.5 h-3.5 fill-current" />
+                        {speedPreset === 'turbo' ? '⚡ Turbo Mode (Fast Streaming)' : '🎯 Quality Mode (Dual-Pass)'}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 bg-white/5 border border-white/10 px-3 py-1.5 rounded-full text-xs font-bold text-stone-300">
+                        <Cpu className="w-3.5 h-3.5 text-stone-400" />
+                        {selectedModel === 'gemini-3.1-flash-lite' ? '3.1 Flash Lite' : selectedModel === 'gemini-3.8-flash' ? '3.8 Flash' : '3.8 Pro'}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-6">
+                      <div className="flex items-center gap-2 text-stone-300 bg-black/40 px-3.5 py-1.5 rounded-full border border-white/10">
+                        <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                        <span className="text-xs font-mono font-bold">
+                          {Math.floor(elapsedSeconds / 60)}:{String(elapsedSeconds % 60).padStart(2, '0')}s
+                        </span>
+                      </div>
+
+                      <div className="text-right">
+                        <div className="text-xs font-black uppercase tracking-wider text-stone-300">
+                          Page {progress.current} of {progress.total || previews.length}
+                        </div>
+                        <div className="text-[10px] text-stone-500 font-bold">
+                          {progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0}% Complete
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Progress Line */}
+                  <div className="w-full h-1.5 bg-white/5 rounded-full overflow-hidden">
+                    <div 
+                      className={cn(
+                        "h-full transition-all duration-300 ease-out",
+                        error ? "bg-red-500" : processingPhase === 'cleaning' ? "bg-amber-400" : "bg-emerald-400"
+                      )}
+                      style={{ width: `${progress.total > 0 ? (progress.current / progress.total) * 100 : 5}%` }}
+                    />
+                  </div>
+
+                  {/* Multi-Page Navigation Strip */}
+                  {previews.length > 1 && (
+                    <div className="flex items-center gap-2 overflow-x-auto pb-2 pt-1 scrollbar-thin">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-stone-400 mr-2 shrink-0">
+                        Pages:
+                      </span>
+                      {previews.map((p) => {
+                        const isDone = results.some(r => r.pageNumber === p.pageNumber);
+                        const isStreaming = Boolean(streamingTexts[p.pageNumber]) && !isDone;
+                        const isSelected = p.pageNumber === activeStreamingPage;
+
+                        return (
+                          <button
+                            key={p.pageNumber}
+                            type="button"
+                            onClick={() => setActiveStreamingPage(p.pageNumber)}
+                            className={cn(
+                              "flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap border cursor-pointer",
+                              isSelected 
+                                ? "bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(52,211,153,0.2)] ring-1 ring-emerald-400/40" 
+                                : isDone
+                                  ? "bg-white/5 border-emerald-500/30 text-stone-300 hover:bg-white/10"
+                                  : isStreaming
+                                    ? "bg-amber-500/10 border-amber-400/40 text-amber-300 animate-pulse"
+                                    : "bg-white/[0.03] border-white/10 text-stone-500 hover:text-stone-300"
+                            )}
+                          >
+                            <span>Page {p.pageNumber}</span>
+                            {isDone && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                            {isStreaming && <Zap className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />}
+                            {!isDone && !isStreaming && <Clock className="w-3.5 h-3.5 text-stone-600" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Split-Screen Comparison Body */}
+                  {(() => {
+                    const activePreview = previews.find(p => p.pageNumber === activeStreamingPage) || previews[0];
+                    const activePageNum = activePreview?.pageNumber || 1;
+                    const pageText = streamingTexts[activePageNum] || '';
+                    const isPageDone = results.some(r => r.pageNumber === activePageNum);
+
+                    return (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 w-full items-stretch">
+                        {/* Left: Original Scanned Note */}
+                        <div className="bg-black/50 border border-white/10 rounded-3xl p-5 flex flex-col h-full min-h-[520px]">
+                          <div className="flex items-center justify-between pb-3 mb-4 border-b border-white/10">
+                            <div className="flex items-center gap-2">
+                              <Split className="w-4 h-4 text-emerald-400" />
+                              <span className="text-xs font-black uppercase tracking-wider text-stone-200">
+                                Original Handwritten Note (Page {activePageNum})
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest bg-white/5 px-2.5 py-1 rounded-full border border-white/5">
+                              Input Document
+                            </span>
+                          </div>
+                          <div className="flex-1 flex items-center justify-center overflow-auto max-h-[620px] rounded-2xl bg-black/60 p-3 border border-white/5">
+                            {activePreview ? (
+                              <img 
+                                src={activePreview.imageBase64} 
+                                alt={`Original Page ${activePageNum}`} 
+                                className="max-h-[580px] w-auto max-w-full object-contain rounded-xl shadow-2xl" 
+                              />
+                            ) : (
+                              <div className="text-stone-500 text-xs">No preview available</div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Right: Live AI Transcription Stream & Rendered Math */}
+                        <div className="bg-black/50 border border-white/10 rounded-3xl p-5 flex flex-col h-full min-h-[520px]">
+                          <div className="flex items-center justify-between pb-3 mb-4 border-b border-white/10">
+                            <div className="flex items-center gap-2.5">
+                              <Activity className={cn("w-4 h-4", isPageDone ? "text-emerald-400" : error ? "text-red-400" : "text-amber-400 animate-pulse")} />
+                              <span className="text-xs font-black uppercase tracking-wider text-stone-200">
+                                Live AI Transcription
+                              </span>
+                              {isPageDone ? (
+                                <span className="text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-md border border-emerald-500/30 flex items-center gap-1">
+                                  <CheckCircle2 className="w-2.5 h-2.5" /> Completed
+                                </span>
+                              ) : error ? (
+                                <span className="text-[10px] font-black uppercase tracking-wider bg-red-500/20 text-red-400 px-2 py-0.5 rounded-md border border-red-500/30 flex items-center gap-1">
+                                  <AlertCircle className="w-2.5 h-2.5" /> Attention Needed
+                                </span>
+                              ) : pageText ? (
+                                <span className="text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-400 px-2 py-0.5 rounded-md border border-amber-500/30 flex items-center gap-1">
+                                  <Zap className="w-2.5 h-2.5 fill-amber-400" /> Streaming Live
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-black uppercase tracking-wider bg-white/5 text-stone-500 px-2 py-0.5 rounded-md border border-white/10">
+                                  Queued
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Stream View Mode Tabs */}
+                            <div className="flex items-center gap-1 bg-white/5 p-1 rounded-xl border border-white/10">
+                              <button
+                                type="button"
+                                onClick={() => setProcessingStreamTab('rendered')}
+                                className={cn(
+                                  "px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer",
+                                  processingStreamTab === 'rendered' 
+                                    ? "bg-emerald-400 text-black shadow-sm font-black" 
+                                    : "text-stone-400 hover:text-white"
+                                )}
+                              >
+                                Rendered Math
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setProcessingStreamTab('raw')}
+                                className={cn(
+                                  "px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer",
+                                  processingStreamTab === 'raw' 
+                                    ? "bg-emerald-400 text-black shadow-sm font-black" 
+                                    : "text-stone-400 hover:text-white"
+                                )}
+                              >
+                                Raw HTML
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex-1 overflow-auto max-h-[620px] rounded-2xl bg-black/60 p-5 border border-white/5">
+                            {pageText ? (
+                              processingStreamTab === 'rendered' ? (
+                                <LiveStreamingPreview 
+                                  html={pageText} 
+                                  isComplete={isPageDone} 
+                                />
+                              ) : (
+                                <pre className="font-mono text-xs text-emerald-300/90 whitespace-pre-wrap break-all leading-relaxed">
+                                  {pageText}
+                                  {!isPageDone && (
+                                    <span className="inline-block w-2 h-3.5 bg-emerald-400 animate-pulse ml-0.5" />
+                                  )}
+                                </pre>
+                              )
+                            ) : error ? (
+                              <div className="h-full flex flex-col items-center justify-center text-center p-6 text-stone-200 space-y-4 my-auto bg-red-500/10 rounded-2xl border border-red-500/20">
+                                <div className="w-12 h-12 rounded-full bg-red-500/20 flex items-center justify-center text-red-400 shrink-0">
+                                  <AlertCircle className="w-6 h-6" />
+                                </div>
+                                <div className="space-y-1.5 max-w-md">
+                                  <h4 className="text-sm font-black uppercase tracking-wider text-red-400">
+                                    {error.includes('Quota') ? 'Daily Quota Limit Reached' : 'Transcription Stopped'}
+                                  </h4>
+                                  <p className="text-xs text-stone-300 leading-relaxed font-medium">
+                                    {error}
+                                  </p>
+                                </div>
+                                <div className="flex flex-col sm:flex-row items-center gap-3 pt-2 flex-wrap justify-center">
+                                  {selectedModel !== 'gemini-3.1-flash-lite' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedModel('gemini-3.1-flash-lite');
+                                        setError(null);
+                                        startConversion();
+                                      }}
+                                      className="flex items-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-black px-5 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-500/20 cursor-pointer"
+                                    >
+                                      <Zap className="w-3.5 h-3.5 fill-black" />
+                                      Switch to 3.1 Flash Lite & Run
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setError(null);
+                                      startConversion();
+                                    }}
+                                    className="flex items-center gap-1.5 bg-white/10 hover:bg-white/20 text-white px-4 py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider transition-all cursor-pointer border border-white/10"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5" />
+                                    Retry
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setError(null);
+                                      setStep('upload');
+                                    }}
+                                    className="text-stone-400 hover:text-stone-200 text-xs font-bold uppercase tracking-wider transition-colors px-2 py-1 cursor-pointer"
+                                  >
+                                    Back to Upload
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="h-full flex flex-col items-center justify-center text-center p-8 text-stone-500 space-y-3 my-auto">
+                                <Loader2 className="w-8 h-8 animate-spin text-stone-600" />
+                                <p className="text-sm font-medium">
+                                  Waiting for processing pipeline to begin Page {activePageNum}...
+                                </p>
+                                <p className="text-xs text-stone-600 max-w-xs">
+                                  {speedPreset === 'turbo' 
+                                    ? 'Running high-concurrency single-pass worker pool.' 
+                                    : 'Processing pages through dual-pass accessibility audit pipeline.'}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Footnote / Speed optimization info */}
+                  <div className="flex items-center justify-between text-[11px] text-stone-500 px-2 pt-2 border-t border-white/5">
+                    <span className="flex items-center gap-1.5">
+                      <Zap className="w-3.5 h-3.5 text-amber-400" />
+                      {speedPreset === 'turbo' 
+                        ? 'Turbo Mode active: Single-pass WCAG AA generation, MathJax latex preservation, 3 concurrent pages.' 
+                        : 'Quality Mode active: Dual-pass verification with post-transcription accessibility remediation.'}
+                    </span>
+                    <span>
+                      MathJax rendered via LaTeX formulas \\( inline \\) and \\[ display \\]
+                    </span>
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -3496,15 +4209,33 @@ export default function App() {
           {error && (
             <div role="alert" className="bg-red-500/10 border border-red-500/20 rounded-3xl p-8 flex items-start gap-4">
               <AlertCircle className="w-6 h-6 text-red-500 shrink-0" aria-hidden="true" />
-              <div>
-                <h3 className="font-bold text-red-500 uppercase tracking-wider text-xs mb-2">Error</h3>
-                <p className="text-red-200/80 text-sm font-medium leading-relaxed">{error}</p>
-                <button 
-                  onClick={() => setError(null)}
-                  className="mt-4 text-xs font-black text-white uppercase tracking-widest hover:underline"
-                >
-                  Reset & Retry
-                </button>
+              <div className="flex-1">
+                <h3 className="font-bold text-red-500 uppercase tracking-wider text-xs mb-2">
+                  {error.includes('Quota') ? 'Daily Quota Limit Exceeded' : 'Error'}
+                </h3>
+                <p className="text-red-200/90 text-sm font-medium leading-relaxed">{error}</p>
+                <div className="flex flex-wrap items-center gap-4 mt-5">
+                  {error.includes('Quota') && selectedModel !== 'gemini-3.1-flash-lite' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedModel('gemini-3.1-flash-lite');
+                        setError(null);
+                      }}
+                      className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-black uppercase tracking-wider rounded-xl transition-all shadow-lg shadow-emerald-500/20 flex items-center gap-2"
+                    >
+                      <Cpu className="w-3.5 h-3.5" />
+                      Switch to Gemini 3.1 Flash Lite
+                    </button>
+                  )}
+                  <button 
+                    type="button"
+                    onClick={() => setError(null)}
+                    className="text-xs font-black text-stone-400 hover:text-white uppercase tracking-widest hover:underline transition-colors"
+                  >
+                    Dismiss
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -3526,6 +4257,10 @@ export default function App() {
                       : diagramDetectionMode === 'auto' 
                         ? 'Inline Diagrams (Auto)' 
                         : 'Inline Diagrams (Manual)'}
+                  </span>
+                  <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 bg-white/5 border border-white/10 rounded-full text-[10px] font-bold text-stone-300 uppercase tracking-widest">
+                    <Cpu className="w-3 h-3 text-emerald-400" />
+                    {selectedModel === 'gemini-3.1-flash-lite' ? '3.1 Flash Lite' : selectedModel === 'gemini-3.8-flash' ? '3.8 Flash' : '3.8 Pro'}
                   </span>
                 </div>
 
@@ -3640,7 +4375,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="w-full md:w-auto space-y-4">
+                <div className="w-full md:w-auto space-y-3">
                   <h3 className="text-xs font-black uppercase tracking-[0.2em] text-stone-500">Export Accessible Document</h3>
                   <div className="flex flex-col sm:flex-row gap-4">
                     <input
@@ -3651,22 +4386,16 @@ export default function App() {
                       className="bg-black/40 border border-white/10 rounded-2xl px-6 py-3 text-sm focus:outline-none focus:border-emerald-500/50 transition-all min-w-[240px]"
                     />
                     <button
-                      onClick={() => handleDownloadPdf()}
-                      className="flex items-center justify-center gap-2 px-6 py-3 bg-white/10 hover:bg-white/20 text-white text-sm font-bold uppercase tracking-widest rounded-2xl border border-white/15 transition-all"
-                      title={`Download ${getBaseFileName()}.pdf`}
-                    >
-                      <Download className="w-4 h-4" />
-                      Download PDF
-                    </button>
-                    <button
                       onClick={() => handleDownload(false)}
                       className="flex items-center justify-center gap-2 px-8 py-3 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-emerald-500/20"
-                      title={`Download ${getBaseFileName()}.html`}
                     >
                       <Download className="w-4 h-4" />
                       Download HTML
                     </button>
                   </div>
+                  <p className="text-[10px] text-stone-400 font-medium">
+                    Exports <span className="font-mono text-emerald-400">{customFileName.trim() ? (customFileName.replace(/\.(html|pdf)$/i, '') + '.html') : `Accessible_${originalFileName.replace('.pdf', '')}.html`}</span> with embedded original PDF link <span className="font-mono text-indigo-400">{customFileName.trim() ? (customFileName.replace(/\.(html|pdf)$/i, '') + '.pdf') : `Accessible_${originalFileName.replace('.pdf', '')}.pdf`}</span>
+                  </p>
                 </div>
               </div>
 
@@ -4038,26 +4767,26 @@ export default function App() {
                       onClick={async () => {
                         setIsProcessing(true);
                         try {
-                          const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
                           const prompt = `
-                            You are an expert academic editor. Below is a page by page HTML transcription of a handwritten lecture notes page.
+                            You are an expert academic editor specializing in clean semantic HTML and WCAG 2.2 AA accessibility for handwritten lecture notes.
                             
-                            TASK: Clean up and refine the HTML structure while maintaining all content and formatting.
+                            TASK: Clean up and refine the HTML structure while maintaining all content, formulas, numberings, and notes structure.
                             
                             CURRENT HTML:
                             ${editingHtml}
                             
                             INSTRUCTIONS:
-                            1. Fix any structural issues or inconsistencies.
-                            2. Ensure proper semantic HTML.
-                            3. Preserve all MathJax and diagram placeholders.
-                            4. Return ONLY the cleaned HTML.
+                            1. PRESERVE ALL NUMBERINGS & HEADINGS: Maintain all question numbers, section numbers, theorem labels, and list numbers (e.g. 1., 2., 24., Q1., (a), Step 1).
+                            2. UNIFORM HEADING STRUCTURE: Use <h4> for primary topics/questions/theorems with numbers included, and <h5> for sub-headings/steps/cases. Never use <h3> inside page content.
+                            3. NO BOXES: Never wrap content in colored box containers (<div class="definition">, <div class="theorem">, etc.). Use clean semantic HTML tags (<h4>, <h5>, <h6>, <p>, <ul>, <ol>, <table>).
+                            4. Preserve all MathJax formatting (\\( inline \\) and \\[ display \\]) and diagram placeholders (<diagram-placeholder>).
+                            5. Return ONLY the cleaned HTML without markdown code fences.
                           `;
-                          const response = await generateContentWithRetry(ai, {
+                          const response = await generateContentWithRetry({
                             contents: [{ parts: [{ text: prompt }] }]
                           });
                           if (response.text) {
-                            setEditingHtml(response.text.replace(/```html|```/g, '').trim());
+                            setEditingHtml(normalizeHtmlStructure(response.text.replace(/```html|```/g, '').trim()));
                           }
                         } catch (err) {
                           console.error(err);
