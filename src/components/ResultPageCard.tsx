@@ -1,0 +1,322 @@
+/**
+ * © 2026 Mahesh Sunkula
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+import React from 'react';
+import {
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  Wand2,
+  RefreshCw,
+  Edit3,
+  Copy,
+  X,
+  Accessibility,
+  AlertTriangle,
+} from 'lucide-react';
+import { cn } from '../lib/cn.ts';
+import { sanitizeHtml } from '../lib/sanitize.ts';
+import { splitByPlaceholders } from '../lib/diagrams.ts';
+import { getTemplateCss } from '../lib/templateCss.ts';
+import { renderPageHtml } from '../lib/export.ts';
+import type { StylingOptions, PageResult, ConversionMode, ResultViewMode, StartConversionFn, ApplyChangesFn } from '../lib/types.ts';
+import { DiagramEditor } from './DiagramEditor';
+import { RequestChangesSection } from './RequestChangesSection';
+
+type SetState<T> = React.Dispatch<React.SetStateAction<T>>;
+
+export interface ResultPageCardProps {
+  key?: string | number; // allowed for list rendering (no @types/react JSX key typing in this project)
+  res: PageResult;
+  results: PageResult[];
+  setResults: SetState<PageResult[]>;
+  isProcessing: boolean;
+  viewMode: ResultViewMode;
+  conversionMode: ConversionMode;
+  stylingOptions: StylingOptions;
+  pageRequestingChanges: number | null;
+  setPageRequestingChanges: SetState<number | null>;
+  setEditingPage: SetState<number | null>;
+  setEditingHtml: SetState<string>;
+  setIsEditingModalOpen: SetState<boolean>;
+  renderStopButton: (label?: string) => React.ReactNode;
+  renderWaitNotice: () => React.ReactNode;
+  startConversion: StartConversionFn;
+  handleApplyChanges: ApplyChangesFn;
+}
+
+/** One page in the results view: the converted page, or an error card with a per-page retry. */
+export const ResultPageCard = ({
+  res,
+  results,
+  setResults,
+  isProcessing,
+  viewMode,
+  conversionMode,
+  stylingOptions,
+  pageRequestingChanges,
+  setPageRequestingChanges,
+  setEditingPage,
+  setEditingHtml,
+  setIsEditingModalOpen,
+  renderStopButton,
+  renderWaitNotice,
+  startConversion,
+  handleApplyChanges
+}: ResultPageCardProps) => {
+  if (res.status !== 'ok') return (
+                    // Failed or cancelled page: error card with a per-page retry
+                    <div
+                      key={res.pageNumber}
+                      role="group"
+                      aria-label={`Page ${res.pageNumber} ${res.status === 'cancelled' ? 'cancelled' : 'failed'}`}
+                      className={cn(
+                        "rounded-[48px] p-12 border flex flex-col md:flex-row gap-8 items-start",
+                        res.status === 'cancelled' ? "bg-white/5 border-white/10" : "bg-red-500/10 border-red-500/20"
+                      )}
+                    >
+                      <img
+                        src={res.imageBase64}
+                        alt={`Original page ${res.pageNumber}`}
+                        className="w-40 aspect-[3/4] object-cover rounded-2xl border border-white/10 opacity-80 shrink-0"
+                      />
+                      <div className="flex-1 space-y-4">
+                        <div className="flex items-center gap-3">
+                          <AlertCircle className={cn("w-5 h-5", res.status === 'cancelled' ? "text-stone-400" : "text-red-400")} aria-hidden="true" />
+                          <h3 className="text-xl font-bold">
+                            Page {res.pageNumber}: {res.status === 'cancelled' ? 'Cancelled' : 'Conversion failed'}
+                          </h3>
+                        </div>
+                        <p className={cn("text-sm leading-relaxed", res.status === 'cancelled' ? "text-stone-400" : "text-red-200/90")}>
+                          {res.error || (res.status === 'cancelled' ? 'This page was not converted because the run was stopped.' : 'This page could not be converted.')}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={isProcessing}
+                          onClick={() => startConversion(undefined, undefined, { onlyPages: [res.pageNumber] })}
+                          className="flex items-center gap-2 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white px-5 py-2.5 rounded-full font-bold text-xs uppercase tracking-wider transition-all border border-white/10"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                          Retry page {res.pageNumber}
+                        </button>
+                      </div>
+                    </div>
+  );
+
+  return (
+                    <div key={res.pageNumber} className="relative space-y-12 bg-white/5 rounded-[48px] p-16 border border-white/10">
+                      {isProcessing && (
+                        <div className="absolute inset-0 z-10 bg-black/40 backdrop-blur-[2px] rounded-[48px] flex items-center justify-center">
+                          <div className="flex flex-col items-center gap-4">
+                            <Loader2 className="w-12 h-12 text-emerald-500 animate-spin" />
+                            <span className="text-xs font-black uppercase tracking-widest text-white">Updating Page {res.pageNumber}...</span>
+                            {renderWaitNotice()}
+                            {renderStopButton()}
+                          </div>
+                        </div>
+                      )}
+                      <div className={cn(
+                        "grid grid-cols-1 gap-16 items-start",
+                        (conversionMode === 'transcription' || conversionMode === 'side-by-side') ? "lg:grid-cols-12" : "lg:grid-cols-1"
+                      )}>
+                        {/* Original Thumbnail (Reference) - Only show in transcription or side-by-side mode */}
+                        {(conversionMode === 'transcription' || conversionMode === 'side-by-side') && (
+                          <div className="lg:col-span-4 space-y-6">
+                            <div className="sticky top-48">
+                              <div className="relative aspect-[3/4] overflow-hidden rounded-[32px] border-4 border-white/10 shadow-2xl">
+                                <img
+                                  src={res.imageBase64}
+                                  alt={`Original page ${res.pageNumber}`}
+                                  className="w-full h-full object-cover opacity-90 hover:opacity-100 transition-opacity"
+                                />
+                                <div className="absolute top-6 left-6 bg-black/80 backdrop-blur-md px-4 py-2 rounded-full border border-white/20">
+                                  <span className="text-xs font-black uppercase tracking-widest">Original Page {res.pageNumber}</span>
+                                </div>
+                              </div>
+                              <div className="mt-8 p-6 bg-white/5 rounded-3xl border border-white/10">
+                                <h4 className="text-xs font-black uppercase tracking-[0.2em] text-stone-500 mb-4">Accessibility Status</h4>
+                                <div className="flex items-center gap-3">
+                                  {res.accessibilityIssues.length === 0 ? (
+                                    <span className="flex items-center gap-2 px-4 py-2 bg-emerald-500/10 text-emerald-500 text-xs font-black uppercase tracking-widest rounded-full border border-emerald-500/20">
+                                      <CheckCircle2 className="w-4 h-4" />
+                                      WCAG AA Pass
+                                    </span>
+                                  ) : (
+                                    <span className={cn(
+                                      "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest rounded-full border",
+                                      res.accessibilityIssues.some(i => i.type === 'error')
+                                        ? "bg-red-500/10 text-red-500 border-red-500/20"
+                                        : "bg-amber-500/10 text-amber-500 border-amber-500/20"
+                                    )}>
+                                      <AlertCircle className="w-4 h-4" />
+                                      {res.accessibilityIssues.length} Alerts
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Preview (Full Width Content) */}
+                        <div className={cn(
+                          "space-y-8",
+                          (conversionMode === 'transcription' || conversionMode === 'side-by-side') ? "lg:col-span-8" : "lg:col-span-12 max-w-4xl mx-auto w-full"
+                        )}>
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-xl font-bold">Page {res.pageNumber}</h3>
+                            <div className="flex items-center gap-3">
+                              <button
+                                onClick={() => {
+                                  if (pageRequestingChanges === res.pageNumber) {
+                                    setPageRequestingChanges(null);
+                                  } else {
+                                    setPageRequestingChanges(res.pageNumber);
+                                  }
+                                }}
+                                className={cn(
+                                  "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest rounded-full border transition-all",
+                                  pageRequestingChanges === res.pageNumber
+                                    ? "bg-indigo-500 text-white border-indigo-400"
+                                    : "bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white border-white/10"
+                                )}
+                              >
+                                <Wand2 className="w-4 h-4" />
+                                Ask AI
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setEditingPage(res.pageNumber);
+                                  setEditingHtml(res.htmlContent);
+                                  setIsEditingModalOpen(true);
+                                }}
+                                className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white text-xs font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                                Edit HTML
+                              </button>
+                              <button
+                                onClick={() => {
+                                  navigator.clipboard.writeText(renderPageHtml(res, conversionMode, { selfStyled: true }));
+                                }}
+                                className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white text-xs font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                              >
+                                <Copy className="w-4 h-4" />
+                                Copy HTML
+                              </button>
+                            </div>
+                          </div>
+
+                          {(res.warnings?.length || res.diagrams.some(d => d.needsReview)) ? (
+                            <div role="status" className="bg-amber-500/10 border border-amber-500/30 rounded-2xl px-5 py-4 space-y-2">
+                              <div className="flex items-center gap-2 text-amber-300 text-[10px] font-black uppercase tracking-widest">
+                                <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
+                                Check this page
+                                {res.diagrams.some(d => d.needsReview) && (
+                                  <span className="ml-2 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-200">
+                                    {res.diagrams.filter(d => d.needsReview).length} diagram{res.diagrams.filter(d => d.needsReview).length === 1 ? '' : 's'} need review
+                                  </span>
+                                )}
+                              </div>
+                              {res.warnings && res.warnings.length > 0 && (
+                                <ul className="list-disc pl-5 text-xs text-amber-100/90 space-y-1">
+                                  {res.warnings.map((w, wIdx) => <li key={wIdx}>{w}</li>)}
+                                </ul>
+                              )}
+                            </div>
+                          ) : null}
+
+                          {pageRequestingChanges === res.pageNumber && (
+                            <div className="animate-in fade-in slide-in-from-top-4 duration-300">
+                              <div className="bg-indigo-500/10 border border-indigo-500/20 rounded-[32px] p-8 mb-8">
+                                <div className="flex items-center justify-between mb-6">
+                                  <div className="flex items-center gap-3">
+                                    <Wand2 className="w-5 h-5 text-indigo-500" />
+                                    <h4 className="text-lg font-bold text-white">Refine Page {res.pageNumber}</h4>
+                                  </div>
+                                  <button
+                                    onClick={() => setPageRequestingChanges(null)}
+                                    className="text-stone-500 hover:text-white transition-colors"
+                                  >
+                                    <X className="w-5 h-5" />
+                                  </button>
+                                </div>
+                                <RequestChangesSection
+                                  isProcessing={isProcessing}
+                                  totalPages={results.length}
+                                  initialPage={res.pageNumber}
+                                  compact={true}
+                                  onApplyChanges={(request, pageNumber) => {
+                                    handleApplyChanges(request, pageNumber);
+                                    setPageRequestingChanges(null);
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="bg-white rounded-[40px] overflow-hidden text-black min-h-[1000px] shadow-[0_0_100px_rgba(0,0,0,0.5)]">
+                            {viewMode === 'preview' ? (
+                              <div className="p-16">
+                                <style>{getTemplateCss(stylingOptions)}</style>
+                                <style>{`
+                                .visual-desc {
+                                  background-color: #f8f9fa !important;
+                                  border-left: 4px solid #6c757d !important;
+                                  padding: 1rem !important;
+                                  margin: 1.5rem 0 !important;
+                                  font-style: italic !important;
+                                  color: #4a5568 !important;
+                                }
+                              `}</style>
+                                {conversionMode === 'inline-diagrams' ? (
+                                  // Render content with interactive diagram editors (model HTML sanitized first)
+                                  splitByPlaceholders(sanitizeHtml(res.htmlContent)).map((part, idx) => {
+                                    if (part.type === 'diagram') {
+                                      const diagId = part.id;
+                                      const diagram = res.diagrams.find(d => d.id === diagId);
+                                      if (diagram) {
+                                        return (
+                                          <DiagramEditor
+                                            key={diagId}
+                                            diagram={diagram}
+                                            onUpdate={(updates) => {
+                                              setResults(prev => prev.map(p =>
+                                                p.pageNumber === res.pageNumber
+                                                  ? {
+                                                    ...p,
+                                                    diagrams: p.diagrams.map(d => d.id === diagId ? { ...d, ...updates } : d)
+                                                  }
+                                                  : p
+                                              ));
+                                            }}
+                                          />
+                                        );
+                                      }
+                                      return null;
+                                    }
+                                    return <div key={idx} className="prose prose-stone max-w-none" dangerouslySetInnerHTML={{ __html: sanitizeHtml(part.html) }} />;
+                                  })
+                                ) : (
+                                  <div
+                                    className="prose prose-stone max-w-none"
+                                    dangerouslySetInnerHTML={{ __html: sanitizeHtml(res.htmlContent) }}
+                                  />
+                                )}
+                              </div>
+                            ) : (
+                              <div className="bg-stone-950 p-12 h-full min-h-[1000px] overflow-auto">
+                                <pre className="text-emerald-500 text-base font-mono leading-relaxed">
+                                  <code>{res.htmlContent}</code>
+                                </pre>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+  );
+};
