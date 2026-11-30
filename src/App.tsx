@@ -6,12 +6,12 @@
 
 import React, { useState, useRef, useEffect } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import { 
-  Upload, 
-  FileText, 
-  Download, 
-  Loader2, 
-  CheckCircle2, 
+import {
+  Upload,
+  FileText,
+  Download,
+  Loader2,
+  CheckCircle2,
   AlertCircle,
   FileUp,
   ExternalLink,
@@ -52,10 +52,31 @@ import {
   Clock,
   Activity,
   Split,
-  ChevronRight
+  ChevronRight,
+  Square
 } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import {
+  abortableDelay,
+  classifyError,
+  extractRetryDelaySeconds,
+  generateContentWithRetry,
+  isAbortError,
+  setDefaultModel,
+  streamContentWithReader,
+  type RequestOptions,
+} from './lib/gemini.ts';
+import { escapeAttr, escapeHtml } from './lib/html.ts';
+import { sanitizeHtml } from './lib/sanitize.ts';
+import { isLooping, trimRepetition } from './lib/repetition.ts';
+import {
+  DEFAULT_DIAGRAM_ALT,
+  reconcilePlaceholders,
+  renderDiagramHtml,
+  replaceDiagramPlaceholders,
+  splitByPlaceholders,
+} from './lib/diagrams.ts';
 
 declare global {
   interface Window {
@@ -77,16 +98,34 @@ function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// Abortable pause; resolves normally when no signal is given.
+const delay = (ms: number, signal?: AbortSignal) => abortableDelay(ms, signal);
+
+// Human-friendly duration for retry hints, e.g. 42 -> "42s", 3725 -> "1h 2m 5s".
+const formatDurationSeconds = (seconds: number): string => {
+  const total = Math.max(0, Math.ceil(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+};
 
 const formatErrorMessage = (err: any, defaultMsg: string): string => {
   const errStr = String(err?.message || err?.status || err || '');
-  if (errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || errStr.includes('Quota exceeded') || err?.status === 429) {
-    const isDailyLimit = errStr.includes('limit: 20') || errStr.includes('requests per day') || errStr.includes('Free Tier') || errStr.includes('Quota exceeded');
-    
-    // Extract retry time if available (e.g., "retry in 10h26m19.805562484s")
-    const retryMatch = errStr.match(/retry in\s+([0-9hms\.]+)/i);
-    const retryTime = retryMatch ? ` Please retry in ${retryMatch[1].split('.')[0]}s.` : '';
+  const kind = classifyError(err);
+  if (kind === 'aborted') {
+    return 'Cancelled by user.';
+  }
+  const status: number | undefined = typeof err?.status === 'number' ? err.status : undefined;
+  if (kind === 'daily-quota' || status === 429 || errStr.includes('RESOURCE_EXHAUSTED')) {
+    const isDailyLimit = kind === 'daily-quota';
+
+    // Prefer the structured retry delay; fall back to text like "retry in 10h26m19.805562484s"
+    const retrySeconds: number | undefined =
+      typeof err?.retryDelaySeconds === 'number' ? err.retryDelaySeconds : extractRetryDelaySeconds({ message: errStr });
+    const retryTime = retrySeconds !== undefined ? ` Please retry in ${formatDurationSeconds(retrySeconds)}.` : '';
 
     let modelName = 'selected AI model';
     if (errStr.includes('gemini-3.8-flash')) modelName = 'Gemini 3.8 Flash';
@@ -98,7 +137,7 @@ const formatErrorMessage = (err: any, defaultMsg: string): string => {
     }
     return `Gemini API Rate Limit reached (429).${retryTime} Please wait a moment before retrying, or switch to Gemini 3.1 Flash Lite.`;
   }
-  if (errStr.includes('503') || errStr.includes('Overloaded') || errStr.includes('warming up') || errStr.includes('high demand')) {
+  if ((status !== undefined && status >= 500) || /Overloaded|warming up|high demand|UNAVAILABLE/i.test(errStr)) {
     return 'Gemini AI service is currently experiencing high demand or warming up. Please wait a moment and try again.';
   }
   if (errStr.includes('API key is not configured')) {
@@ -120,207 +159,21 @@ const safeJsonParse = <T,>(text: string | undefined | null, fallback: T): T => {
     if (objMatch) {
       try {
         return JSON.parse(objMatch[0]);
-      } catch {}
+      } catch { }
     }
     const arrMatch = cleaned.match(/\[[\s\S]*\]/);
     if (arrMatch) {
       try {
         return JSON.parse(arrMatch[0]);
-      } catch {}
+      } catch { }
     }
     return fallback;
   }
 };
 
-let activeSelectedModel = 'gemini-3.1-flash-lite';
-
+// Retry/stream helpers live in ./lib/gemini.ts (status-code aware, abortable, unit tested).
 export const setActiveSelectedModel = (model: string) => {
-  activeSelectedModel = model;
-};
-
-const generateContentWithRetry = async (
-  firstArg: any,
-  secondArg?: any,
-  maxRetries = 4,
-  initialDelayMs = 2000
-): Promise<{ text: string }> => {
-  const rawParams = secondArg !== undefined ? secondArg : firstArg;
-  const params = typeof rawParams === 'object' && rawParams !== null ? { ...rawParams } : {};
-  if (!params.model) {
-    params.model = activeSelectedModel;
-  }
-  let attempt = 0;
-  let lastError: any = null;
-
-  while (attempt < maxRetries) {
-    try {
-      const res = await fetch("/api/gemini/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(params),
-      });
-
-      const text = await res.text();
-      let data: any = {};
-      try {
-        data = JSON.parse(text);
-      } catch {
-        // Body is not JSON (e.g. gateway warmup HTML page)
-        const isHtml = text.trim().startsWith("<");
-        const err: any = new Error(
-          isHtml
-            ? "Server is warming up or temporarily overloaded (received gateway response)."
-            : `Unexpected non-JSON response from server (${res.status}): ${text.slice(0, 100)}`
-        );
-        err.status = isHtml ? 503 : res.status;
-        err.isTransient = true;
-        throw err;
-      }
-
-      if (!res.ok) {
-        const errorMsg =
-          (typeof data.error === 'string' ? data.error : JSON.stringify(data.error)) ||
-          `Server request failed with status ${res.status}`;
-        const err: any = new Error(errorMsg);
-        err.status = res.status;
-        throw err;
-      }
-
-      return { text: data.text || '' };
-    } catch (err: any) {
-      lastError = err;
-      attempt++;
-
-      const errStr = String(err?.message || err?.status || err || '');
-      const isDailyLimit = errStr.includes('limit: 20') || 
-                           errStr.includes('per day limit') || 
-                           errStr.includes('daily limit') ||
-                           errStr.includes('requests per day') || 
-                           errStr.includes('limit exceeded on Free Tier');
-
-      // Daily quota exhaustion cannot be recovered by retrying immediately; exit immediately to show UI prompt
-      if (isDailyLimit) {
-        throw err;
-      }
-
-      const isRateLimit = errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || err?.status === 429;
-      const isTransient =
-        isRateLimit ||
-        errStr.includes('503') ||
-        errStr.includes('500') ||
-        errStr.includes('Overloaded') ||
-        errStr.includes('warming up') ||
-        errStr.includes('gateway') ||
-        errStr.includes('high demand') ||
-        Boolean(err?.isTransient);
-
-      if (!isTransient || attempt >= maxRetries) {
-        throw err;
-      }
-
-      const backoffTime = initialDelayMs * Math.pow(2, attempt - 1) + Math.random() * 800;
-      console.warn(`[Gemini API] Rate limit or transient error (attempt ${attempt}/${maxRetries}). Retrying in ${Math.round(backoffTime)}ms...`, err);
-      await delay(backoffTime);
-    }
-  }
-
-  throw lastError;
-};
-
-const streamContentWithReader = async (
-  rawPayload: any,
-  onChunk: (accumulated: string, delta: string) => void,
-  signal?: AbortSignal
-): Promise<{ text: string }> => {
-  const params = typeof rawPayload === 'object' && rawPayload !== null ? { ...rawPayload } : {};
-  if (!params.model) {
-    params.model = activeSelectedModel;
-  }
-
-  try {
-    const res = await fetch("/api/gemini/stream", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
-      signal
-    });
-
-    if (!res.ok) {
-      const text = await res.text();
-      let errorData: any = {};
-      try { errorData = JSON.parse(text); } catch {}
-      const errMsg = errorData.error || text || `Stream error ${res.status}`;
-      const isDailyLimit = errMsg.includes('limit: 20') || 
-                           errMsg.includes('per day limit') || 
-                           errMsg.includes('daily limit') ||
-                           errMsg.includes('requests per day') || 
-                           errMsg.includes('limit exceeded on Free Tier');
-      if (isDailyLimit || res.status === 429) {
-        const err: any = new Error(errMsg);
-        err.status = res.status;
-        throw err;
-      }
-      return generateContentWithRetry(params);
-    }
-
-    const reader = res.body?.getReader();
-    if (!reader) {
-      return generateContentWithRetry(params);
-    }
-
-    const decoder = new TextDecoder();
-    let accumulated = '';
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data: ')) continue;
-        const dataStr = trimmed.slice(6);
-        if (dataStr === '[DONE]') continue;
-
-        try {
-          const parsed = JSON.parse(dataStr);
-          if (parsed.error) {
-            throw new Error(parsed.error);
-          }
-          if (parsed.text) {
-            accumulated += parsed.text;
-            onChunk(accumulated, parsed.text);
-          }
-        } catch (parseErr: any) {
-          if (parseErr?.message && !parseErr.message.includes('Unexpected') && !parseErr.message.includes('JSON')) {
-            throw parseErr;
-          }
-        }
-      }
-    }
-
-    if (!accumulated) {
-      return generateContentWithRetry(params);
-    }
-
-    return { text: accumulated };
-  } catch (err: any) {
-    const errStr = String(err?.message || err?.status || err || '');
-    const isDailyLimit = errStr.includes('limit: 20') || 
-                         errStr.includes('per day limit') || 
-                         errStr.includes('daily limit') ||
-                         errStr.includes('requests per day') || 
-                         errStr.includes('limit exceeded on Free Tier');
-    if (isDailyLimit || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED')) {
-      throw err;
-    }
-    console.warn('[Gemini Stream] Stream failed, falling back to unary generateContentWithRetry:', err);
-    return generateContentWithRetry(params);
-  }
+  setDefaultModel(model);
 };
 
 interface StylingOptions {
@@ -342,6 +195,8 @@ interface DiagramData {
   editedBase64: string;
   alt: string;
   width: number; // percentage 0-100
+  title?: string; // short title suggested by "Refine with AI"
+  needsReview?: boolean; // true when the model omitted this diagram and it was placed automatically
 }
 
 interface ManualSelection {
@@ -358,12 +213,17 @@ interface PagePreview {
   height: number;
 }
 
+type PageStatus = 'ok' | 'error' | 'cancelled';
+
 interface PageResult {
   pageNumber: number;
   imageBase64: string;
   htmlContent: string;
   accessibilityIssues: AccessibilityIssue[];
   diagrams: DiagramData[];
+  status: PageStatus; // 'error' / 'cancelled' pages have no usable htmlContent
+  error?: string; // user-facing reason when status !== 'ok'
+  warnings?: string[]; // non-fatal problems worth reviewing (trimmed loop, failed re-run, ...)
 }
 
 const Skeleton = ({ className }: { className?: string }) => (
@@ -383,14 +243,14 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
             <p className="text-xs text-stone-500">v2.5.0 • Learn how to create accessible lecture notes</p>
           </div>
         </div>
-        <button 
+        <button
           onClick={onClose}
           className="p-3 hover:bg-white/10 rounded-full transition-colors text-stone-400 hover:text-white"
         >
           <X className="w-6 h-6" />
         </button>
       </div>
-      
+
       <div className="flex-1 overflow-y-auto p-12">
         <div className="max-w-4xl mx-auto space-y-16">
           {/* Introduction */}
@@ -453,13 +313,13 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
           {/* Detailed Mode Breakdown */}
           <section className="space-y-12">
             <h3 className="text-2xl font-bold text-white">Conversion Modes & Formats</h3>
-            
+
             <div className="grid grid-cols-1 gap-12">
               <div className="space-y-6">
                 <p className="text-stone-400 text-sm leading-relaxed">
                   InkAccess uses advanced AI multimodal reasoning with full WCAG 2.2 Level AA accessibility auditing to transcribe handwritten notes, mathematical expressions, and visual diagrams with highest fidelity.
                 </p>
-                
+
                 <div className="space-y-8 mt-6">
                   {/* Category 1: In-line Diagrams */}
                   <div className="space-y-4">
@@ -500,7 +360,7 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
                           <h6 className="font-bold text-white">Page by Page</h6>
                         </div>
                         <p className="text-xs text-stone-400 leading-relaxed">
-                          A linear, accessible flow. Each page of your original notes is displayed, followed immediately by its full HTML conversion. 
+                          A linear, accessible flow. Each page of your original notes is displayed, followed immediately by its full HTML conversion.
                           <br /><br />
                           <span className="text-amber-400/80">Best for:</span> Screen readers and mobile reading where a single column is preferred.
                         </p>
@@ -511,7 +371,7 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
                           <h6 className="font-bold text-white">Side by Side</h6>
                         </div>
                         <p className="text-xs text-stone-400 leading-relaxed">
-                          A professional verification layout. Displays the original notes and the converted HTML in a split-view. 
+                          A professional verification layout. Displays the original notes and the converted HTML in a split-view.
                           <br /><br />
                           <span className="text-purple-400/80">Best for:</span> Cross-referencing formulas and ensuring that the AI captured every detail correctly.
                         </p>
@@ -549,7 +409,7 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
               </li>
             </ul>
           </section>
-          
+
           <footer className="py-12 text-center border-t border-white/10">
             <p className="text-stone-500 text-xs font-black uppercase tracking-[0.3em]">InkAccess v2.5.0 • Built for Accessibility</p>
           </footer>
@@ -559,11 +419,11 @@ const Documentation = ({ onClose }: { onClose: () => void }) => {
   );
 };
 
-const StylingPanel = ({ 
-  options, 
-  onUpdate 
-}: { 
-  options: StylingOptions; 
+const StylingPanel = ({
+  options,
+  onUpdate
+}: {
+  options: StylingOptions;
   onUpdate: (updates: Partial<StylingOptions>) => void;
 }) => {
   return (
@@ -572,19 +432,19 @@ const StylingPanel = ({
         <Edit3 className="w-5 h-5 text-indigo-400" />
         <h3 className="text-sm font-black uppercase tracking-widest text-white">Customize Document Styling</h3>
       </div>
-      
+
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
         <div className="space-y-3">
           <label className="text-[10px] font-black uppercase tracking-widest text-stone-500">Primary Accent Color</label>
           <div className="flex items-center gap-3">
-            <input 
-              type="color" 
+            <input
+              type="color"
               value={options.primaryColor}
               onChange={(e) => onUpdate({ primaryColor: e.target.value })}
               className="w-10 h-10 rounded-lg bg-transparent border-none cursor-pointer"
             />
-            <input 
-              type="text" 
+            <input
+              type="text"
               value={options.primaryColor}
               onChange={(e) => onUpdate({ primaryColor: e.target.value })}
               className="flex-1 bg-black/40 border border-white/10 rounded-xl px-4 py-2 text-xs font-mono focus:outline-none focus:border-indigo-500/50"
@@ -594,7 +454,7 @@ const StylingPanel = ({
 
         <div className="space-y-3">
           <label className="text-[10px] font-black uppercase tracking-widest text-stone-500">Font Family</label>
-          <select 
+          <select
             value={options.fontFamily}
             onChange={(e) => onUpdate({ fontFamily: e.target.value })}
             className="w-full bg-black/40 border border-white/10 rounded-xl px-4 py-2 text-xs focus:outline-none focus:border-indigo-500/50"
@@ -609,7 +469,7 @@ const StylingPanel = ({
 
         <div className="space-y-3">
           <label className="text-[10px] font-black uppercase tracking-widest text-stone-500">Content Max Width</label>
-          <select 
+          <select
             value={options.contentMaxWidth}
             onChange={(e) => onUpdate({ contentMaxWidth: e.target.value })}
             className="w-full bg-black/40 border border-white/10 rounded-xl px-4 py-2 text-xs focus:outline-none focus:border-indigo-500/50"
@@ -624,10 +484,10 @@ const StylingPanel = ({
         <div className="space-y-3">
           <label className="text-[10px] font-black uppercase tracking-widest text-stone-500">Base Font Size</label>
           <div className="flex items-center gap-4">
-            <input 
-              type="range" 
-              min="12" 
-              max="24" 
+            <input
+              type="range"
+              min="12"
+              max="24"
               value={parseInt(options.fontSize)}
               onChange={(e) => onUpdate({ fontSize: `${e.target.value}px` })}
               className="flex-1 accent-indigo-500"
@@ -639,10 +499,10 @@ const StylingPanel = ({
         <div className="space-y-3">
           <label className="text-[10px] font-black uppercase tracking-widest text-stone-500">Line Height</label>
           <div className="flex items-center gap-4">
-            <input 
-              type="range" 
-              min="1" 
-              max="2" 
+            <input
+              type="range"
+              min="1"
+              max="2"
               step="0.1"
               value={parseFloat(options.lineHeight)}
               onChange={(e) => onUpdate({ lineHeight: e.target.value })}
@@ -656,14 +516,14 @@ const StylingPanel = ({
   );
 };
 
-const FullDocumentPreview = ({ 
-  results, 
-  stylingOptions, 
+const FullDocumentPreview = ({
+  results,
+  stylingOptions,
   conversionMode,
   noteLayoutFormat: initialLayout = 'continuous',
-  onClose 
-}: { 
-  results: PageResult[]; 
+  onClose
+}: {
+  results: PageResult[];
   stylingOptions: StylingOptions;
   conversionMode: string;
   noteLayoutFormat?: 'continuous' | 'paginated';
@@ -699,27 +559,13 @@ const FullDocumentPreview = ({
     }
   }, [results, layoutMode]);
 
-  // Construct continuous html content
+  // Construct continuous html content (diagram text is escaped, model HTML is sanitized)
   const processedPages = results.map(res => {
     let pageHtml = res.htmlContent;
     if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
-      res.diagrams.forEach(diag => {
-        const escapedAlt = diag.alt.replace(/"/g, '&quot;');
-        const imgHtml = `
-          <div class="inline-diagram-container" style="width: ${diag.width}%; margin: 30px auto;">
-            <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-            ${diag.alt ? `
-            <div class="visual-desc">
-              <strong>Visual Description:</strong>
-              <span>${diag.alt}</span>
-            </div>` : ''}
-          </div>
-        `;
-        const placeholderRegex = new RegExp('<diagram-placeholder[^>]*id="' + diag.id + '"[^>]*>(?:.*?' + '<' + '/diagram-placeholder>)?', 'g');
-        pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
-      });
+      pageHtml = replaceDiagramPlaceholders<DiagramData>(pageHtml, res.diagrams, diag => renderDiagramHtml(diag));
     }
-    return pageHtml;
+    return sanitizeHtml(pageHtml);
   });
 
   return (
@@ -761,7 +607,7 @@ const FullDocumentPreview = ({
             </button>
           </div>
 
-          <button 
+          <button
             onClick={onClose}
             className="p-3 hover:bg-white/10 rounded-full transition-colors text-stone-400 hover:text-white"
           >
@@ -769,7 +615,7 @@ const FullDocumentPreview = ({
           </button>
         </div>
       </div>
-      
+
       <div className="flex-1 overflow-y-auto p-12 bg-stone-100" ref={previewRef}>
         <div className="max-w-[900px] mx-auto space-y-12">
           <style>{getTemplateCss(stylingOptions)}</style>
@@ -806,9 +652,9 @@ const FullDocumentPreview = ({
 
           {layoutMode === 'continuous' ? (
             <div className="bg-white p-12 rounded-2xl shadow-xl border border-stone-200">
-              <div 
+              <div
                 className="page-content continuous-flow prose prose-stone max-w-none space-y-6"
-                dangerouslySetInnerHTML={{ __html: processedPages.join('') }} 
+                dangerouslySetInnerHTML={{ __html: processedPages.join('') }}
               />
             </div>
           ) : (
@@ -830,14 +676,14 @@ const FullDocumentPreview = ({
   );
 };
 
-const ManualDiagramSelector = ({ 
-  pageImage, 
-  selections, 
+const ManualDiagramSelector = ({
+  pageImage,
+  selections,
   onUpdate,
   onError
-}: { 
-  pageImage: string; 
-  selections: ManualSelection[]; 
+}: {
+  pageImage: string;
+  selections: ManualSelection[];
   onUpdate: (selections: ManualSelection[]) => void;
   onError?: (err: string) => void;
 }) => {
@@ -872,21 +718,21 @@ const ManualDiagramSelector = ({
       selections.forEach(sel => {
         const isSelected = sel.id === selectedId;
         const { xmin, ymin, xmax, ymax } = sel.bounds;
-        
+
         ctx.beginPath();
         ctx.strokeStyle = isSelected ? '#34d399' : '#10b981'; // emerald-400 vs emerald-500
         ctx.lineWidth = isSelected ? 4 : 2;
         ctx.setLineDash(isSelected ? [] : [5, 5]);
-        
+
         if (sel.points.length > 1 && !isSelected) {
           ctx.moveTo(sel.points[0].x * canvas.width / 1000, sel.points[0].y * canvas.height / 1000);
           sel.points.forEach(p => ctx.lineTo(p.x * canvas.width / 1000, p.y * canvas.height / 1000));
           ctx.closePath();
         } else {
           ctx.rect(
-            xmin * canvas.width / 1000, 
-            ymin * canvas.height / 1000, 
-            (xmax - xmin) * canvas.width / 1000, 
+            xmin * canvas.width / 1000,
+            ymin * canvas.height / 1000,
+            (xmax - xmin) * canvas.width / 1000,
             (ymax - ymin) * canvas.height / 1000
           );
         }
@@ -940,9 +786,9 @@ const ManualDiagramSelector = ({
           const start = currentPoints[0];
           const end = currentPoints[currentPoints.length - 1];
           ctx.rect(
-            start.x * canvas.width / 1000, 
-            start.y * canvas.height / 1000, 
-            (end.x - start.x) * canvas.width / 1000, 
+            start.x * canvas.width / 1000,
+            start.y * canvas.height / 1000,
+            (end.x - start.x) * canvas.width / 1000,
             (end.y - start.y) * canvas.height / 1000
           );
         }
@@ -958,13 +804,13 @@ const ManualDiagramSelector = ({
   const autoDetectDiagrams = async () => {
     if (isAutoDetecting) return;
     setIsAutoDetecting(true);
-    
+
     try {
       const canvas = canvasRef.current;
       if (!canvas) return;
-      
+
       const imageBase64 = canvas.toDataURL('image/png').split(',')[1];
-      
+
       const prompt = `
         Identify ONLY substantial standalone diagrams, graphs, charts, geometry, and technical illustrations on this page.
 
@@ -1042,7 +888,7 @@ const ManualDiagramSelector = ({
       if (sel) {
         const handleSize = 15; // Larger hit area
         const { xmin, ymin, xmax, ymax } = sel.bounds;
-        
+
         if (Math.abs(x - xmin) < handleSize && Math.abs(y - ymin) < handleSize) {
           setDragMode('resize-tl');
           setDragStart({ x, y, bounds: { ...sel.bounds } });
@@ -1063,7 +909,7 @@ const ManualDiagramSelector = ({
           setDragStart({ x, y, bounds: { ...sel.bounds } });
           return;
         }
-        
+
         // Check for move hit
         if (x >= xmin && x <= xmax && y >= ymin && y <= ymax) {
           setDragMode('move');
@@ -1074,8 +920,8 @@ const ManualDiagramSelector = ({
     }
 
     // Check for selection hit
-    const hit = selections.find(sel => 
-      x >= sel.bounds.xmin && x <= sel.bounds.xmax && 
+    const hit = selections.find(sel =>
+      x >= sel.bounds.xmin && x <= sel.bounds.xmax &&
       y >= sel.bounds.ymin && y <= sel.bounds.ymax
     );
 
@@ -1123,13 +969,15 @@ const ManualDiagramSelector = ({
         newBounds.ymax = Math.max(dragStart.bounds.ymin + 10, dragStart.bounds.ymax + dy);
       }
 
-      const updatedSelections = selections.map(s => 
-        s.id === selectedId ? { ...s, bounds: newBounds, points: [
-          { x: newBounds.xmin, y: newBounds.ymin },
-          { x: newBounds.xmax, y: newBounds.ymin },
-          { x: newBounds.xmax, y: newBounds.ymax },
-          { x: newBounds.xmin, y: newBounds.ymax }
-        ] } : s
+      const updatedSelections = selections.map(s =>
+        s.id === selectedId ? {
+          ...s, bounds: newBounds, points: [
+            { x: newBounds.xmin, y: newBounds.ymin },
+            { x: newBounds.xmax, y: newBounds.ymin },
+            { x: newBounds.xmax, y: newBounds.ymax },
+            { x: newBounds.xmin, y: newBounds.ymax }
+          ]
+        } : s
       );
       onUpdate(updatedSelections);
       return;
@@ -1151,8 +999,8 @@ const ManualDiagramSelector = ({
         }
       }
       if (cursor === 'crosshair') {
-        const hit = selections.find(sel => 
-          x >= sel.bounds.xmin && x <= sel.bounds.xmax && 
+        const hit = selections.find(sel =>
+          x >= sel.bounds.xmin && x <= sel.bounds.xmax &&
           y >= sel.bounds.ymin && y <= sel.bounds.ymax
         );
         if (hit) cursor = 'pointer';
@@ -1207,7 +1055,7 @@ const ManualDiagramSelector = ({
     <div className="space-y-4">
       <div className="flex items-center justify-between bg-white/5 p-3 rounded-xl border border-white/10">
         <div className="flex items-center gap-2">
-          <button 
+          <button
             onClick={() => setTool('lasso')}
             className={cn(
               "p-2 rounded-lg transition-all",
@@ -1217,7 +1065,7 @@ const ManualDiagramSelector = ({
           >
             <Wand2 className="w-5 h-5" />
           </button>
-          <button 
+          <button
             onClick={() => setTool('rect')}
             className={cn(
               "p-2 rounded-lg transition-all",
@@ -1228,7 +1076,7 @@ const ManualDiagramSelector = ({
             <Maximize2 className="w-5 h-5" />
           </button>
           <div className="w-px h-6 bg-white/10 mx-2" />
-          <button 
+          <button
             onClick={() => onUpdate([])}
             className="p-2 rounded-lg hover:bg-red-500/20 text-red-400 transition-all"
             title="Clear All"
@@ -1238,7 +1086,7 @@ const ManualDiagramSelector = ({
 
           <div className="w-px h-6 bg-white/10 mx-2" />
 
-          <button 
+          <button
             onClick={autoDetectDiagrams}
             disabled={isAutoDetecting}
             className={cn(
@@ -1255,8 +1103,8 @@ const ManualDiagramSelector = ({
           <span>{selections.length} Diagrams Selected</span>
         </div>
       </div>
-      
-      <div 
+
+      <div
         ref={containerRef}
         className="relative overflow-hidden rounded-2xl border border-white/10 bg-black cursor-crosshair"
         onMouseDown={handleMouseDown}
@@ -1292,7 +1140,7 @@ const ManualDiagramSelector = ({
               <Type className="w-4 h-4 text-emerald-500" />
               <span className="text-[10px] font-black uppercase tracking-widest text-stone-400">Diagram Alt Text</span>
             </div>
-            <button 
+            <button
               onClick={() => setSelectedId(null)}
               className="text-[10px] font-bold uppercase tracking-widest text-stone-500 hover:text-white transition-colors"
             >
@@ -1302,7 +1150,7 @@ const ManualDiagramSelector = ({
           <textarea
             value={selections.find(s => s.id === selectedId)?.alt || ''}
             onChange={(e) => {
-              const updated = selections.map(s => 
+              const updated = selections.map(s =>
                 s.id === selectedId ? { ...s, alt: e.target.value } : s
               );
               onUpdate(updated);
@@ -1316,11 +1164,11 @@ const ManualDiagramSelector = ({
   );
 };
 
-const DiagramEditor = ({ 
-  diagram, 
-  onUpdate 
-}: { 
-  diagram: DiagramData; 
+const DiagramEditor = ({
+  diagram,
+  onUpdate
+}: {
+  diagram: DiagramData;
   onUpdate: (updates: Partial<DiagramData>) => void;
   key?: string;
 }) => {
@@ -1330,12 +1178,12 @@ const DiagramEditor = ({
   const [brushSize, setBrushSize] = useState(20);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const [isRefining, setIsRefining] = useState(false);
-  
+
   // Image filters
   const [contrast, setContrast] = useState(100);
   const [brightness, setBrightness] = useState(100);
   const [isInverted, setIsInverted] = useState(false);
-  
+
   // History management
   const [history, setHistory] = useState<string[]>([diagram.editedBase64]);
   const [historyIndex, setHistoryIndex] = useState(0);
@@ -1351,7 +1199,7 @@ const DiagramEditor = ({
       canvas.width = img.width;
       canvas.height = img.height;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      
+
       // Apply filters
       ctx.filter = `contrast(${contrast}%) brightness(${brightness}%) ${isInverted ? 'invert(100%)' : ''}`;
       ctx.drawImage(img, 0, 0);
@@ -1371,10 +1219,10 @@ const DiagramEditor = ({
   const refineWithAI = async () => {
     if (isRefining) return;
     setIsRefining(true);
-    
+
     try {
       const imageBase64 = diagram.editedBase64.split(',')[1];
-      
+
       const prompt = `
         Analyze this cropped diagram from handwritten lecture notes.
         
@@ -1405,9 +1253,17 @@ const DiagramEditor = ({
         }
       });
 
-      const data = safeJsonParse<{ refinedAlt?: string }>(response.text, {});
-      if (data.refinedAlt) {
-        onUpdate({ alt: data.refinedAlt });
+      const data = safeJsonParse<{ refinedAlt?: unknown; suggestedTitle?: unknown }>(response.text, {});
+      const updates: Partial<DiagramData> = {};
+      if (typeof data.refinedAlt === 'string' && data.refinedAlt.trim()) {
+        updates.alt = data.refinedAlt.trim();
+      }
+      // Keep the suggested title instead of discarding it
+      if (typeof data.suggestedTitle === 'string' && data.suggestedTitle.trim()) {
+        updates.title = data.suggestedTitle.trim().slice(0, 200);
+      }
+      if (Object.keys(updates).length > 0) {
+        onUpdate(updates);
       }
     } catch (err) {
       console.error('AI Refinement error:', err);
@@ -1466,7 +1322,7 @@ const DiagramEditor = ({
     const rect = canvas.getBoundingClientRect();
     const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
-    
+
     let clientX, clientY;
     if ('touches' in e) {
       clientX = e.touches[0].clientX;
@@ -1478,7 +1334,7 @@ const DiagramEditor = ({
 
     const x = (clientX - rect.left) * scaleX;
     const y = (clientY - rect.top) * scaleY;
-    
+
     setMousePos({ x: clientX - rect.left, y: clientY - rect.top });
 
     if (!isDrawing || !isErasing) return;
@@ -1491,6 +1347,32 @@ const DiagramEditor = ({
 
   return (
     <div className="group relative bg-stone-50 rounded-2xl p-6 border border-stone-200 my-8 transition-all hover:shadow-md">
+      {(diagram.needsReview || diagram.title) && (
+        <div className="flex flex-wrap items-center gap-3 mb-4">
+          {diagram.title && (
+            <span className="text-sm font-bold text-stone-700">{diagram.title}</span>
+          )}
+          {diagram.needsReview && (
+            <span
+              role="status"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-black uppercase tracking-widest"
+              title="This diagram was inserted automatically because the model did not place it. Check its position and description."
+            >
+              <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+              Needs review
+            </span>
+          )}
+          {diagram.needsReview && (
+            <button
+              type="button"
+              onClick={() => onUpdate({ needsReview: false })}
+              className="text-[10px] font-bold uppercase tracking-widest text-stone-500 hover:text-stone-800 underline"
+            >
+              Mark reviewed
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
         <div className="flex items-center gap-4">
           <button
@@ -1503,15 +1385,15 @@ const DiagramEditor = ({
             <Eraser className="w-4 h-4" />
             {isErasing ? "Eraser Active" : "Eraser"}
           </button>
-          
+
           {isErasing && (
             <div className="flex items-center gap-2 bg-stone-100 px-3 py-1.5 rounded-lg border border-stone-200">
               <span className="text-[10px] font-bold text-stone-400 uppercase">Size</span>
-              <input 
-                type="range" 
-                min="5" 
-                max="100" 
-                value={brushSize} 
+              <input
+                type="range"
+                min="5"
+                max="100"
+                value={brushSize}
                 onChange={(e) => setBrushSize(parseInt(e.target.value))}
                 className="w-20 accent-emerald-500"
               />
@@ -1520,14 +1402,14 @@ const DiagramEditor = ({
           )}
 
           <div className="h-4 w-px bg-stone-300 mx-2" />
-          
+
           <div className="flex items-center gap-2">
             <Minimize2 className="w-4 h-4 text-stone-400" />
-            <input 
-              type="range" 
-              min="10" 
-              max="300" 
-              value={diagram.width} 
+            <input
+              type="range"
+              min="10"
+              max="300"
+              value={diagram.width}
               onChange={(e) => onUpdate({ width: parseInt(e.target.value) })}
               className="w-32 accent-emerald-500"
             />
@@ -1549,9 +1431,9 @@ const DiagramEditor = ({
             {isRefining ? "Refining..." : "Refine with AI"}
           </button>
         </div>
-        
+
         <div className="flex items-center gap-2">
-          <button 
+          <button
             onClick={undo}
             disabled={historyIndex === 0}
             className="p-2 text-stone-400 hover:text-stone-600 disabled:opacity-30 transition-colors"
@@ -1559,7 +1441,7 @@ const DiagramEditor = ({
           >
             <Undo2 className="w-4 h-4" />
           </button>
-          <button 
+          <button
             onClick={redo}
             disabled={historyIndex === history.length - 1}
             className="p-2 text-stone-400 hover:text-stone-600 disabled:opacity-30 transition-colors"
@@ -1570,7 +1452,7 @@ const DiagramEditor = ({
 
           <div className="h-4 w-px bg-stone-300 mx-1" />
 
-          <button 
+          <button
             onClick={() => {
               const canvas = canvasRef.current;
               const ctx = canvas?.getContext('2d');
@@ -1585,8 +1467,8 @@ const DiagramEditor = ({
             <Trash2 className="w-4 h-4" />
             Clear
           </button>
-          
-          <button 
+
+          <button
             onClick={() => {
               addToHistory(diagram.originalBase64);
             }}
@@ -1604,8 +1486,8 @@ const DiagramEditor = ({
           <label className="text-[10px] font-black uppercase tracking-widest text-stone-500 flex justify-between">
             Contrast <span>{contrast}%</span>
           </label>
-          <input 
-            type="range" min="50" max="200" value={contrast} 
+          <input
+            type="range" min="50" max="200" value={contrast}
             onChange={(e) => setContrast(parseInt(e.target.value))}
             className="w-full accent-emerald-500"
           />
@@ -1614,8 +1496,8 @@ const DiagramEditor = ({
           <label className="text-[10px] font-black uppercase tracking-widest text-stone-500 flex justify-between">
             Brightness <span>{brightness}%</span>
           </label>
-          <input 
-            type="range" min="50" max="200" value={brightness} 
+          <input
+            type="range" min="50" max="200" value={brightness}
             onChange={(e) => setBrightness(parseInt(e.target.value))}
             className="w-full accent-emerald-500"
           />
@@ -1635,8 +1517,8 @@ const DiagramEditor = ({
             disabled={contrast === 100 && brightness === 100 && !isInverted}
             className={cn(
               "w-full py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest transition-all border",
-              contrast === 100 && brightness === 100 && !isInverted 
-                ? "bg-stone-200 text-stone-400 border-stone-200 cursor-not-allowed" 
+              contrast === 100 && brightness === 100 && !isInverted
+                ? "bg-stone-200 text-stone-400 border-stone-200 cursor-not-allowed"
                 : "bg-emerald-500 text-white border-emerald-600 hover:bg-emerald-600 shadow-sm"
             )}
           >
@@ -1655,15 +1537,15 @@ const DiagramEditor = ({
           onTouchStart={startDrawing}
           onTouchMove={draw}
           onTouchEnd={stopDrawing}
-          style={{ 
-            width: `${diagram.width}%`, 
+          style={{
+            width: `${diagram.width}%`,
             height: 'auto',
             display: 'block',
             margin: '0 auto'
           }}
         />
         {isErasing && (
-          <div 
+          <div
             className="absolute pointer-events-none border-2 border-emerald-500 rounded-full bg-emerald-500/20"
             style={{
               left: mousePos.x,
@@ -1689,14 +1571,14 @@ const DiagramEditor = ({
             </span>
           )}
         </div>
-        
+
         <textarea
           value={diagram.alt}
           onChange={(e) => onUpdate({ alt: e.target.value })}
           placeholder="Describe this diagram in detail (axes, labels, trends, etc.) for someone who cannot see it..."
           className="w-full bg-white border border-stone-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500/50 transition-all min-h-[100px] shadow-inner"
         />
-        
+
         {diagram.alt && (
           <div className="bg-stone-50 rounded-xl p-5 border border-stone-200/60 shadow-sm">
             <div className="flex items-center gap-2 mb-3">
@@ -1717,15 +1599,15 @@ const DiagramEditor = ({
   );
 };
 
-const RequestChangesSection = ({ 
-  onApplyChanges, 
-  isProcessing, 
+const RequestChangesSection = ({
+  onApplyChanges,
+  isProcessing,
   totalPages,
   initialPage = 'all',
   compact = false
-}: { 
-  onApplyChanges: (request: string, pageNumber: number | 'all') => void, 
-  isProcessing: boolean, 
+}: {
+  onApplyChanges: (request: string, pageNumber: number | 'all') => void,
+  isProcessing: boolean,
   totalPages: number,
   initialPage?: number | 'all',
   compact?: boolean
@@ -1787,8 +1669,8 @@ const RequestChangesSection = ({
                 onClick={() => setTargetPage('all')}
                 className={cn(
                   "px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-widest transition-all border",
-                  targetPage === 'all' 
-                    ? "bg-indigo-500 text-white border-indigo-400 shadow-lg shadow-indigo-500/20" 
+                  targetPage === 'all'
+                    ? "bg-indigo-500 text-white border-indigo-400 shadow-lg shadow-indigo-500/20"
                     : "bg-white/5 text-stone-500 border-white/10 hover:bg-white/10"
                 )}
               >
@@ -1801,8 +1683,8 @@ const RequestChangesSection = ({
                   onClick={() => setTargetPage(i + 1)}
                   className={cn(
                     "px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-widest transition-all border",
-                    targetPage === i + 1 
-                      ? "bg-indigo-500 text-white border-indigo-400 shadow-lg shadow-indigo-500/20" 
+                    targetPage === i + 1
+                      ? "bg-indigo-500 text-white border-indigo-400 shadow-lg shadow-indigo-500/20"
                       : "bg-white/5 text-stone-500 border-white/10 hover:bg-white/10"
                   )}
                 >
@@ -1830,9 +1712,9 @@ const RequestChangesSection = ({
             {isProcessing ? <RefreshCw className="w-5 h-5 animate-spin" /> : <Wand2 className="w-5 h-5" />}
             {targetPage === 'all' ? 'Apply Changes to All Pages' : `Apply Changes to Page ${targetPage}`}
           </button>
-          
+
           <p className="text-center text-[10px] text-stone-500 uppercase tracking-widest font-bold">
-            {targetPage === 'all' 
+            {targetPage === 'all'
               ? "This will re-process all pages using your specific instructions."
               : `This will re-process only Page ${targetPage} using your specific instructions.`}
           </p>
@@ -1866,7 +1748,7 @@ const checkAccessibility = (html: string): AccessibilityIssue[] => {
   const hasDiagramKeywords = ['diagram', 'graph', 'chart', 'figure', 'illustration', 'sketch', 'drawing'].some(kw => text.includes(kw));
   const hasVisualDesc = doc.querySelector('.visual-desc') !== null;
   const hasPlaceholders = doc.querySelector('diagram-placeholder') !== null;
-  
+
   if (hasDiagramKeywords && !hasVisualDesc && !hasPlaceholders) {
     issues.push({
       type: 'warning',
@@ -2009,7 +1891,7 @@ const normalizeHtmlStructure = (html: string): string => {
     if (current && current.parentNode && current.tagName.toLowerCase() === 'p') {
       const pText = current.textContent?.trim() || '';
       const isStandaloneNumber = /^(\d+[\.\)]|\(?\d+\)?|Q\d+[\.\:]?|Question\s*\d+[\.\:]?|Problem\s*\d+[\.\:]?|Theorem\s*\d+[\.\:]?|Part\s+[A-Z\d]+[\.\:]?|\([a-z]\)|[a-z]\)|\([i|v|x]+\)|Case\s*\d+[\.\:]?|Step\s*\d+[\.\:]?)$/i.test(pText);
-      
+
       if (isStandaloneNumber) {
         if (next && (next.tagName.toLowerCase() === 'h4' || next.tagName.toLowerCase() === 'h5' || next.tagName.toLowerCase() === 'h6')) {
           const nextText = next.textContent?.trim() || '';
@@ -2037,7 +1919,7 @@ const normalizeHtmlStructure = (html: string): string => {
   return body.innerHTML;
 };
 
-const runWcagCleanup = async (html: string, pageNumber: number): Promise<string> => {
+const runWcagCleanup = async (html: string, pageNumber: number, requestOptions: RequestOptions = {}): Promise<string> => {
   const prompt = `
     You are an accessibility and document structure expert specializing in WCAG 2.2 Level AA compliance for handwritten academic notes.
     
@@ -2073,20 +1955,22 @@ const runWcagCleanup = async (html: string, pageNumber: number): Promise<string>
     - Return ONLY the cleaned HTML.
     - Do not include markdown code blocks or explanations.
   `;
-  
+
   try {
     const response = await generateContentWithRetry({
       contents: [{ parts: [{ text: prompt }] }]
-    });
+    }, requestOptions);
     const result = (response.text || '').replace(/```html|```/g, '').trim();
     return normalizeHtmlStructure(result);
   } catch (err) {
+    // Cancellation must propagate so the run can stop; other cleanup failures fall back to the draft
+    if (isAbortError(err)) throw err;
     console.error('Cleanup error:', err);
     return normalizeHtmlStructure(html);
   }
 };
 
-const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[]> => {
+const autoDetectDiagrams = async (imageBase64: string, requestOptions: RequestOptions = {}): Promise<ManualSelection[]> => {
   const prompt = `
     Analyze this handwritten lecture notes page and identify ONLY substantial standalone diagrams, graphs, illustrations, or figures.
 
@@ -2112,7 +1996,7 @@ const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[
     Return ONLY a JSON array of objects with 'box_2d' property in normalized coordinates (0-1000).
     Example: [{"box_2d": [100, 200, 300, 400]}]
   `;
-  
+
   try {
     const response = await generateContentWithRetry({
       contents: [
@@ -2126,7 +2010,7 @@ const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[
       config: {
         responseMimeType: "application/json"
       }
-    });
+    }, requestOptions);
     let data = safeJsonParse<any[]>(response.text, []);
     if (!Array.isArray(data)) data = [];
 
@@ -2144,10 +2028,10 @@ const autoDetectDiagrams = async (imageBase64: string): Promise<ManualSelection[
       // Must meet minimum height/width and area
       if (height < MIN_DIMENSION && width < MIN_DIMENSION) return false;
       if (area < MIN_AREA) return false;
-      
+
       // Filter out thin lines (e.g. underlines, strikethroughs, or margin bracket bars)
       if (height < 25 || width < 25) return false;
-      
+
       // Filter out extreme aspect ratios typical of sentence underlines or margin lines
       const aspectRatio = width / Math.max(1, height);
       if (aspectRatio > 8 || aspectRatio < 0.12) return false;
@@ -2473,19 +2357,19 @@ const LiveStreamingPreview = ({
       // @ts-ignore
       if (window.MathJax && window.MathJax.typesetPromise && containerRef.current) {
         // @ts-ignore
-        window.MathJax.typesetPromise([containerRef.current]).catch(() => {});
+        window.MathJax.typesetPromise([containerRef.current]).catch(() => { });
       }
     }, 250);
 
     return () => clearTimeout(timer);
   }, [html]);
 
-  const sanitized = html.replace(/```html|```/g, '').trim();
+  const sanitized = sanitizeHtml(html.replace(/```html|```/g, '').trim());
 
   return (
     <div className="relative font-sans text-stone-200 text-sm leading-relaxed space-y-3">
       {sanitized ? (
-        <div 
+        <div
           ref={containerRef}
           dangerouslySetInnerHTML={{ __html: sanitized }}
           className="prose prose-invert max-w-none text-stone-200 [&_h4]:text-lg [&_h4]:font-black [&_h4]:text-emerald-400 [&_h4]:mt-4 [&_h4]:mb-2 [&_h5]:text-sm [&_h5]:font-bold [&_h5]:text-stone-300 [&_h5]:mt-3 [&_h5]:mb-1 [&_p]:text-stone-300 [&_p]:mb-2.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:text-stone-300 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-white/10 [&_th]:p-2 [&_td]:border [&_td]:border-white/10 [&_td]:p-2"
@@ -2547,6 +2431,76 @@ export default function App() {
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [processingStreamTab, setProcessingStreamTab] = useState<'rendered' | 'raw'>('rendered');
   const modalPreviewRef = useRef<HTMLDivElement>(null);
+  // Per-page diagram detection failures (page still converts, with no diagram selections)
+  const [detectionWarnings, setDetectionWarnings] = useState<Record<number, string>>({});
+  const detectionWarningsRef = useRef<Record<number, string>>({});
+  // Backoff currently in progress ("Waiting 12 s…"), set from the retry helpers' onWait callback
+  const [waitInfo, setWaitInfo] = useState<{ until: number; attempt: number } | null>(null);
+  const [isStopping, setIsStopping] = useState(false);
+  // One AbortController per run (conversion, auto-detect, apply-changes)
+  const runControllerRef = useRef<AbortController | null>(null);
+  const resultsRef = useRef<PageResult[]>([]);
+
+  useEffect(() => {
+    resultsRef.current = results;
+  }, [results]);
+
+  const beginRun = (): AbortController => {
+    runControllerRef.current?.abort();
+    const controller = new AbortController();
+    runControllerRef.current = controller;
+    setIsStopping(false);
+    setWaitInfo(null);
+    return controller;
+  };
+
+  const endRun = (controller: AbortController) => {
+    if (runControllerRef.current === controller) {
+      runControllerRef.current = null;
+    }
+    setWaitInfo(null);
+    setIsStopping(false);
+  };
+
+  const handleStop = () => {
+    if (runControllerRef.current && !runControllerRef.current.signal.aborted) {
+      setIsStopping(true);
+      runControllerRef.current.abort();
+    }
+  };
+
+  const makeRequestOptions = (signal: AbortSignal): RequestOptions => ({
+    signal,
+    onWait: (seconds, attempt) => {
+      setWaitInfo({ until: Date.now() + seconds * 1000, attempt });
+    },
+  });
+
+  const waitRemainingSeconds = waitInfo ? Math.max(0, Math.ceil((waitInfo.until - Date.now()) / 1000)) : 0;
+
+  // Visible Stop control for any running conversion / detection / edit
+  const renderStopButton = (label = 'Stop') => (
+    <button
+      type="button"
+      onClick={handleStop}
+      disabled={isStopping}
+      aria-label={isStopping ? 'Stopping the current run' : `${label} the current run`}
+      className="flex items-center gap-2 bg-red-500/10 hover:bg-red-500/20 disabled:opacity-60 text-red-300 px-4 py-2 rounded-full text-[10px] font-black uppercase tracking-widest border border-red-500/30 transition-all"
+    >
+      {isStopping ? <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" /> : <Square className="w-3 h-3 fill-red-300" aria-hidden="true" />}
+      {isStopping ? 'Stopping…' : label}
+    </button>
+  );
+
+  // "Waiting 12 s…" while a rate-limit / overload backoff is in progress
+  const renderWaitNotice = () => (
+    waitInfo && waitRemainingSeconds > 0 ? (
+      <span role="status" className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-amber-300 bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 rounded-full">
+        <Clock className="w-3 h-3" aria-hidden="true" />
+        Waiting {waitRemainingSeconds} s… (retry {waitInfo.attempt})
+      </span>
+    ) : null
+  );
 
   useEffect(() => {
     setActiveSelectedModel(selectedModel);
@@ -2593,51 +2547,74 @@ export default function App() {
   };
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleAutoDetectAll = async (targetPreviews?: PagePreview[]) => {
+  // Returns the merged selections, or null when the run was stopped by the user.
+  // A page whose detection fails gets no selections plus a warning instead of aborting the run.
+  const handleAutoDetectAll = async (targetPreviews?: PagePreview[]): Promise<Record<number, ManualSelection[]> | null> => {
     const activePreviews = targetPreviews || previews;
     if (activePreviews.length === 0) return {};
+
+    const controller = beginRun();
+    const { signal } = controller;
+    const requestOptions = makeRequestOptions(signal);
 
     setIsProcessing(true);
     setProcessingPhase('detecting');
     setProgress({ current: 0, total: activePreviews.length });
-    
-    const newManualSelections: Record<number, ManualSelection[]> = { ...manualSelections };
-    
+
+    // A fresh upload (targetPreviews given) must not inherit selections from a previous document
+    const newManualSelections: Record<number, ManualSelection[]> = targetPreviews ? {} : { ...manualSelections };
+    const newWarnings: Record<number, string> = targetPreviews ? {} : { ...detectionWarningsRef.current };
+
     try {
       const CONCURRENCY_LIMIT = 2;
       let completedCount = 0;
 
       const detectSinglePage = async (preview: PagePreview) => {
-        // Compress image for detection to optimize speed and precision
-        const compressed = await compressImage(
-          preview.imageBase64, 
-          1600, 
-          0.75
-        );
-        const imageBase64 = compressed.split(',')[1];
-        
-        const detections = await autoDetectDiagrams(imageBase64);
-        newManualSelections[preview.pageNumber] = detections;
+        try {
+          // Compress image for detection to optimize speed and precision
+          const compressed = await compressImage(
+            preview.imageBase64,
+            1600,
+            0.75
+          );
+          const imageBase64 = compressed.split(',')[1];
+
+          const detections = await autoDetectDiagrams(imageBase64, requestOptions);
+          newManualSelections[preview.pageNumber] = detections;
+          delete newWarnings[preview.pageNumber];
+        } catch (err) {
+          if (signal.aborted || isAbortError(err)) return; // stopped: leave this page untouched
+          console.error(`Auto-detection failed for page ${preview.pageNumber}:`, err);
+          newManualSelections[preview.pageNumber] = [];
+          newWarnings[preview.pageNumber] = formatErrorMessage(err, 'Diagram detection failed for this page.');
+        }
         completedCount++;
         setProgress({ current: completedCount, total: activePreviews.length });
       };
 
       for (let i = 0; i < activePreviews.length; i += CONCURRENCY_LIMIT) {
+        if (signal.aborted) break;
         const batch = activePreviews.slice(i, i + CONCURRENCY_LIMIT);
         await Promise.all(batch.map(preview => detectSinglePage(preview)));
         if (i + CONCURRENCY_LIMIT < activePreviews.length) {
-          await delay(350); // Pacing delay to avoid rate limit spikes
+          await delay(350, signal).catch(() => { }); // Pacing delay to avoid rate limit spikes
         }
       }
 
+      // Keep whatever finished, even when stopped part-way
       setManualSelections(newManualSelections);
-      return newManualSelections;
-    } catch (err) {
-      console.error(err);
-      setError(formatErrorMessage(err, 'Auto-detection failed. Please try manual selection.'));
-      throw err;
+      detectionWarningsRef.current = newWarnings;
+      setDetectionWarnings(newWarnings);
+
+      const failedCount = activePreviews.filter(p => newWarnings[p.pageNumber]).length;
+      if (!signal.aborted && failedCount === activePreviews.length) {
+        setError(`Auto-detection failed on every page: ${newWarnings[activePreviews[0].pageNumber]} You can select diagrams manually.`);
+      }
+
+      return signal.aborted ? null : newManualSelections;
     } finally {
       setIsProcessing(false);
+      endRun(controller);
     }
   };
 
@@ -2712,6 +2689,8 @@ export default function App() {
     setError(null);
     setResults([]);
     setManualSelections({});
+    detectionWarningsRef.current = {};
+    setDetectionWarnings({});
     setOriginalFileName(file.name);
     setOriginalFile(file);
 
@@ -2746,7 +2725,7 @@ export default function App() {
         canvas.width = viewport.width;
         // @ts-ignore - pdfjs-dist types can be tricky between versions
         await page.render({ canvasContext: context!, viewport }).promise;
-        
+
         pagePreviews.push({
           pageNumber: i,
           imageBase64: canvas.toDataURL('image/png'),
@@ -2757,12 +2736,17 @@ export default function App() {
       }
 
       setPreviews(pagePreviews);
-      
+
       if (conversionMode === 'inline-diagrams') {
         if (diagramDetectionMode === 'auto') {
           try {
             const selections = await handleAutoDetectAll(pagePreviews);
-            await startConversion(selections, pagePreviews);
+            if (selections) {
+              await startConversion(selections, pagePreviews);
+            } else {
+              // Stopped during detection: let the user review what was found so far
+              setStep('select');
+            }
           } catch (autoErr) {
             console.warn('Auto-detection error, remaining on select step:', autoErr);
             setStep('select');
@@ -2782,17 +2766,50 @@ export default function App() {
     }
   };
 
-  const startConversion = async (providedSelections?: Record<number, ManualSelection[]>, providedPreviews?: PagePreview[]) => {
-    const activePreviews = providedPreviews || previews;
+  // `onlyPages` re-runs just those pages (e.g. "Retry failed pages") and keeps every other result.
+  const startConversion = async (
+    providedSelections?: Record<number, ManualSelection[]>,
+    providedPreviews?: PagePreview[],
+    options: { onlyPages?: number[] } = {}
+  ) => {
+    const allPreviews = providedPreviews || previews;
+    const onlyPages = options.onlyPages;
+    const activePreviews = onlyPages
+      ? allPreviews.filter(p => onlyPages.includes(p.pageNumber))
+      : allPreviews;
     if (activePreviews.length === 0) return;
+
+    const controller = beginRun();
+    const { signal } = controller;
+    const requestOptions = makeRequestOptions(signal);
+
+    // Previous successful results: a page that fails on re-conversion keeps its old result.
+    const previousByPage = new Map<number, PageResult>();
+    for (const r of resultsRef.current) {
+      if (r.status === 'ok') previousByPage.set(r.pageNumber, r);
+    }
+    const runResults = new Map<number, PageResult>();
+    if (onlyPages) {
+      for (const r of resultsRef.current) runResults.set(r.pageNumber, r);
+    }
+    const upsertResult = (result: PageResult) => {
+      runResults.set(result.pageNumber, result);
+      const sorted = Array.from(runResults.values()).sort((a, b) => a.pageNumber - b.pageNumber);
+      resultsRef.current = sorted;
+      setResults(sorted);
+    };
+    const settledPages = new Set<number>();
 
     setIsProcessing(true);
     setStep('processing');
     setProcessingPhase('converting');
     setError(null);
-    setResults([]);
-    setStreamingTexts({});
-    setElapsedSeconds(0);
+    if (!onlyPages) {
+      setResults([]);
+      resultsRef.current = [];
+      setStreamingTexts({});
+      setElapsedSeconds(0);
+    }
     if (activePreviews[0]) {
       setActiveStreamingPage(activePreviews[0].pageNumber);
     }
@@ -2802,20 +2819,25 @@ export default function App() {
       const totalPages = activePreviews.length;
       setProgress({ current: 0, total: totalPages });
 
-      const CONCURRENCY_LIMIT = speedPreset === 'turbo' 
+      const CONCURRENCY_LIMIT = speedPreset === 'turbo'
         ? (selectedModel === 'gemini-3.1-flash-lite' ? 3 : 2)
         : 2;
 
-      const processSinglePage = async (preview: PagePreview) => {
+      const convertSinglePage = async (preview: PagePreview) => {
         const i = preview.pageNumber;
         const selections = (providedSelections || manualSelections)[i] || [];
-        
+        const pageWarnings: string[] = [];
+        if (detectionWarningsRef.current[i]) {
+          pageWarnings.push(`Diagram detection failed: ${detectionWarningsRef.current[i]}`);
+        }
+
         // 4. Intelligent Caching check
         const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selections.length}_${speedPreset}`;
         if (resultCache.has(cacheKey)) {
           const cached = resultCache.get(cacheKey)!;
           setStreamingTexts(prev => ({ ...prev, [i]: cached.htmlContent }));
-          setResults(prev => [...prev, cached].sort((a, b) => a.pageNumber - b.pageNumber));
+          upsertResult({ ...cached, status: 'ok' });
+          settledPages.add(i);
           completedCount++;
           setProgress({ current: completedCount, total: totalPages });
           return;
@@ -2825,8 +2847,8 @@ export default function App() {
         const maxWidth = speedPreset === 'turbo' ? 1200 : 1600;
         const quality = speedPreset === 'turbo' ? 0.80 : 0.85;
         const compressedBase64Full = await compressImage(
-          preview.imageBase64, 
-          maxWidth, 
+          preview.imageBase64,
+          maxWidth,
           quality
         );
         const imageBase64 = compressedBase64Full.split(',')[1];
@@ -2943,9 +2965,16 @@ export default function App() {
             ...prev,
             [i]: accumulated
           }));
-        });
+        }, { ...requestOptions, stopWhen: isLooping, stopCheckEveryChars: 1000 });
 
-        let cleanedHtml = (response.text || '').replace(/```html|```/g, '').trim();
+        let rawText = response.text || '';
+        // Repetition loop: the stream was cut early (or ended looping); keep the useful prefix.
+        if (response.stoppedEarly || isLooping(rawText)) {
+          rawText = trimRepetition(rawText);
+          pageWarnings.push('The model started repeating itself; the repeated output was trimmed. Please check the end of this page.');
+        }
+
+        let cleanedHtml = rawText.replace(/```html|```/g, '').trim();
         cleanedHtml = normalizeHtmlStructure(cleanedHtml);
         const diagrams: DiagramData[] = [];
 
@@ -2964,53 +2993,95 @@ export default function App() {
           mainCanvas.height = img.height;
           mainCtx?.drawImage(img, 0, 0);
 
-          for (const placeholder of placeholders) {
-            const placeholderId = placeholder.getAttribute('id') || '';
-            const match = placeholderId.match(/diag-(\d+)/);
-            const selectionIndex = match ? parseInt(match[1]) : -1;
-            const selection = selections[selectionIndex];
+          // Crop one selection out of the page image and register it as a diagram
+          const cropSelection = (
+            placeholder: Element,
+            selection: ManualSelection,
+            alt: string,
+            needsReview: boolean
+          ) => {
+            const { xmin, ymin, xmax, ymax } = selection.bounds;
+            const id = `diag-${Math.random().toString(36).substr(2, 9)}`;
 
-            if (selection) {
-              const { xmin, ymin, xmax, ymax } = selection.bounds;
-              // Check both alt attribute and inner text for the description
-              const altAttr = placeholder.getAttribute('alt');
-              const innerText = placeholder.textContent?.trim();
-              const alt = altAttr || innerText || selection.alt || 'Diagram from notes';
-              
-              const id = `diag-${Math.random().toString(36).substr(2, 9)}`;
+            const cropCanvas = document.createElement('canvas');
+            const cropCtx = cropCanvas.getContext('2d');
 
-              const cropCanvas = document.createElement('canvas');
-              const cropCtx = cropCanvas.getContext('2d');
-              
-              const sourceX = (xmin / 1000) * mainCanvas.width;
-              const sourceY = (ymin / 1000) * mainCanvas.height;
-              const sourceWidth = ((xmax - xmin) / 1000) * mainCanvas.width;
-              const sourceHeight = ((ymax - ymin) / 1000) * mainCanvas.height;
+            const sourceX = (xmin / 1000) * mainCanvas.width;
+            const sourceY = (ymin / 1000) * mainCanvas.height;
+            const sourceWidth = ((xmax - xmin) / 1000) * mainCanvas.width;
+            const sourceHeight = ((ymax - ymin) / 1000) * mainCanvas.height;
 
-              cropCanvas.width = sourceWidth;
-              cropCanvas.height = sourceHeight;
+            cropCanvas.width = sourceWidth;
+            cropCanvas.height = sourceHeight;
 
-              if (cropCtx) {
-                cropCtx.drawImage(
-                  mainCanvas,
-                  sourceX, sourceY, sourceWidth, sourceHeight,
-                  0, 0, sourceWidth, sourceHeight
-                );
-                
-                const croppedBase64 = cropCanvas.toDataURL('image/png');
-                
-                diagrams.push({
-                  id,
-                  originalBase64: croppedBase64,
-                  editedBase64: croppedBase64,
-                  alt,
-                  width: 100
-                });
-
-                placeholder.setAttribute('id', id);
-              }
+            if (!cropCtx) {
+              placeholder.remove();
+              return;
             }
+            cropCtx.drawImage(
+              mainCanvas,
+              sourceX, sourceY, sourceWidth, sourceHeight,
+              0, 0, sourceWidth, sourceHeight
+            );
+
+            const croppedBase64 = cropCanvas.toDataURL('image/png');
+
+            diagrams.push({
+              id,
+              originalBase64: croppedBase64,
+              editedBase64: croppedBase64,
+              alt,
+              width: 100,
+              ...(needsReview ? { needsReview: true } : {})
+            });
+
+            placeholder.setAttribute('id', id);
+          };
+
+          // Index of the top-level block (child of <body>) that holds each placeholder
+          const topLevelBlocks = Array.from(doc.body.children);
+          const blockIndexOf = (el: Element): number => {
+            let node: Element | null = el;
+            while (node && node.parentElement && node.parentElement !== doc.body) {
+              node = node.parentElement;
+            }
+            const idx = node ? topLevelBlocks.indexOf(node) : -1;
+            return idx >= 0 ? idx : topLevelBlocks.length;
+          };
+
+          const reconciliation = reconcilePlaceholders(
+            placeholders.map(ph => ({ id: ph.getAttribute('id'), blockIndex: blockIndexOf(ph) })),
+            selections,
+            topLevelBlocks.length
+          );
+
+          // (a) Selections the model skipped: insert a placeholder near its vertical position.
+          // Done first, while every block in the snapshot is still attached to the document.
+          for (const insert of reconciliation.inserts) {
+            const selection = selections[insert.selectionIndex];
+            const el = doc.createElement('diagram-placeholder');
+            doc.body.insertBefore(el, topLevelBlocks[insert.beforeBlock] ?? null);
+            cropSelection(el, selection, selection.alt || DEFAULT_DIAGRAM_ALT, true);
           }
+          if (reconciliation.inserts.length > 0) {
+            const n = reconciliation.inserts.length;
+            pageWarnings.push(`${n} diagram${n === 1 ? ' was' : 's were'} not placed by the model and ${n === 1 ? 'was' : 'were'} inserted automatically. Please check the position and description.`);
+          }
+
+          // (b) unknown ids and (c) duplicates are dropped; the rest are cropped in place
+          placeholders.forEach((placeholder, idx) => {
+            const decision = reconciliation.decisions[idx];
+            if (decision.action === 'remove') {
+              placeholder.remove();
+              return;
+            }
+            const selection = selections[decision.selectionIndex];
+            // Check both alt attribute and inner text for the description
+            const altAttr = placeholder.getAttribute('alt');
+            const innerText = placeholder.textContent?.trim();
+            const alt = altAttr || innerText || selection.alt || DEFAULT_DIAGRAM_ALT;
+            cropSelection(placeholder, selection, alt, false);
+          });
           cleanedHtml = doc.body.innerHTML;
         }
 
@@ -3021,67 +3092,150 @@ export default function App() {
           const issues = checkAccessibility(cleanedHtml);
           if (issues.length > 0) {
             setProcessingPhase('cleaning');
-            cleanedHtml = await runWcagCleanup(cleanedHtml, i);
+            cleanedHtml = await runWcagCleanup(cleanedHtml, i, requestOptions);
             setProcessingPhase('converting');
           }
         }
         cleanedHtml = normalizeHtmlStructure(cleanedHtml);
 
         const accessibilityIssues = checkAccessibility(cleanedHtml);
-        
+
         const result: PageResult = {
           pageNumber: i,
           imageBase64: preview.imageBase64,
           htmlContent: cleanedHtml,
           accessibilityIssues,
-          diagrams
+          diagrams,
+          status: 'ok',
+          ...(pageWarnings.length > 0 ? { warnings: pageWarnings } : {})
         };
 
-        // 4. Update Cache & Streaming Text
-        resultCache.set(cacheKey, result);
+        // 4. Update Cache & Streaming Text (results with warnings are not cached so a re-run can do better)
+        if (pageWarnings.length === 0) {
+          resultCache.set(cacheKey, result);
+        }
         setStreamingTexts(prev => ({ ...prev, [i]: cleanedHtml }));
 
         // 2. Streaming Results (Incremental UI)
-        setResults(prev => [...prev, result].sort((a, b) => a.pageNumber - b.pageNumber));
+        upsertResult(result);
+        settledPages.add(i);
         completedCount++;
         setProgress({ current: completedCount, total: totalPages });
       };
 
+      // Per-page failure isolation: one bad page never aborts the rest of the run
+      const processSinglePage = async (preview: PagePreview) => {
+        const i = preview.pageNumber;
+        try {
+          await convertSinglePage(preview);
+        } catch (err) {
+          if (signal.aborted || isAbortError(err)) return; // handled after the loop as "cancelled"
+          console.error(`Conversion failed for page ${i}:`, err);
+          const message = formatErrorMessage(err, 'This page could not be converted.');
+          const previous = previousByPage.get(i);
+          if (previous) {
+            const otherWarnings = (previous.warnings || []).filter(w => !w.startsWith('Re-conversion failed'));
+            upsertResult({
+              ...previous,
+              warnings: [...otherWarnings, `Re-conversion failed, showing the previous result: ${message}`]
+            });
+          } else {
+            upsertResult({
+              pageNumber: i,
+              imageBase64: preview.imageBase64,
+              htmlContent: '',
+              accessibilityIssues: [],
+              diagrams: [],
+              status: 'error',
+              error: message
+            });
+          }
+          settledPages.add(i);
+          completedCount++;
+          setProgress({ current: completedCount, total: totalPages });
+        }
+      };
+
       for (let i = 0; i < activePreviews.length; i += CONCURRENCY_LIMIT) {
+        if (signal.aborted) break;
         const batch = activePreviews.slice(i, i + CONCURRENCY_LIMIT);
         await Promise.all(batch.map(p => processSinglePage(p)));
         if (i + CONCURRENCY_LIMIT < activePreviews.length) {
-          await delay(350); // Pacing delay to avoid rate limit spikes
+          await delay(350, signal).catch(() => { }); // Pacing delay to avoid rate limit spikes
         }
       }
 
-      setStep('results');
+      // Stopped: pages that never finished are "cancelled" (or keep their previous result)
+      if (signal.aborted) {
+        for (const preview of activePreviews) {
+          if (settledPages.has(preview.pageNumber)) continue;
+          const previous = previousByPage.get(preview.pageNumber);
+          upsertResult(previous ?? {
+            pageNumber: preview.pageNumber,
+            imageBase64: preview.imageBase64,
+            htmlContent: '',
+            accessibilityIssues: [],
+            diagrams: [],
+            status: 'cancelled',
+            error: 'Cancelled before this page finished.'
+          });
+        }
+      }
+
+      const finalResults = Array.from(runResults.values());
+      const anyOk = finalResults.some(r => r.status === 'ok');
+      if (anyOk) {
+        setStep('results');
+      } else if (signal.aborted) {
+        if (conversionMode === 'inline-diagrams') {
+          setStep('select');
+        } else {
+          // Stay in the studio; its error panel offers Retry / Start over
+          setError('Conversion cancelled before any page finished.');
+        }
+      } else {
+        // Every page failed: show the error cards so the user can retry them
+        const firstError = finalResults.find(r => r.status === 'error')?.error;
+        setStep('results');
+        setError(`No page could be converted. ${firstError || ''}`.trim());
+      }
     } catch (err) {
       console.error(err);
       setError(formatErrorMessage(err, 'An error occurred while processing the PDF. Please try again.'));
     } finally {
       setIsProcessing(false);
+      endRun(controller);
     }
   };
 
   const handleApplyChanges = async (userRequest: string, pageNumber: number | 'all' = 'all') => {
     if (results.length === 0) return;
 
+    const controller = beginRun();
+    const { signal } = controller;
+    const requestOptions = makeRequestOptions(signal);
+
     setIsProcessing(true);
     setProcessingPhase('cleaning'); // Re-using cleaning phase for refinement
     setError(null);
 
+    const updatedResults = [...results];
+    const failures: Array<{ pageNumber: number; message: string }> = [];
+
     try {
-      const updatedResults = [...results];
-      
       // Process each page's HTML content with the user's request
       const processPageEdit = async (index: number) => {
         const currentResult = updatedResults[index];
-        
+
         // Skip if we are targeting a specific page and this isn't it
         if (pageNumber !== 'all' && currentResult.pageNumber !== pageNumber) {
           return;
         }
+        // Failed/cancelled pages have no content to edit
+        if (currentResult.status !== 'ok') {
+          return;
+        }
+        if (signal.aborted) return;
 
         const prompt = `
           You are an expert academic editor specializing in clean semantic HTML and WCAG 2.2 AA accessibility for handwritten lecture notes.
@@ -3106,51 +3260,84 @@ export default function App() {
           8. Return ONLY the updated HTML content. Do not include markdown code blocks.
         `;
 
-        const response = await generateContentWithRetry({
-          contents: [{ parts: [{ text: prompt }] }]
-        });
+        const otherWarnings = (currentResult.warnings || []).filter(
+          w => !w.startsWith('Requested change failed') && !w.startsWith('The edited output repeated')
+        );
+        try {
+          const response = await generateContentWithRetry({
+            contents: [{ parts: [{ text: prompt }] }]
+          }, requestOptions);
 
-        const newHtml = normalizeHtmlStructure((response.text || currentResult.htmlContent).replace(/```html|```/g, '').trim());
-        
-        // Update the result in the array
-        updatedResults[index] = {
-          ...currentResult,
-          htmlContent: newHtml
-        };
+          let responseText = response.text || '';
+          const editWarnings: string[] = [];
+          if (isLooping(responseText)) {
+            responseText = trimRepetition(responseText);
+            editWarnings.push('The edited output repeated itself and was trimmed. Please check the end of this page.');
+          }
+
+          const newHtml = normalizeHtmlStructure((responseText || currentResult.htmlContent).replace(/```html|```/g, '').trim());
+
+          // Update the result in the array
+          const warnings = [...otherWarnings, ...editWarnings];
+          updatedResults[index] = {
+            ...currentResult,
+            htmlContent: newHtml,
+            warnings: warnings.length > 0 ? warnings : undefined
+          };
+        } catch (err) {
+          if (signal.aborted || isAbortError(err)) return; // stopped: keep the old HTML silently
+          console.error(`Applying changes failed for page ${currentResult.pageNumber}:`, err);
+          const message = formatErrorMessage(err, 'The requested change could not be applied.');
+          failures.push({ pageNumber: currentResult.pageNumber, message });
+          // Keep the old HTML, flag the page
+          updatedResults[index] = {
+            ...currentResult,
+            warnings: [...otherWarnings, `Requested change failed, the previous version was kept: ${message}`]
+          };
+        }
       };
 
       // Process pages in small paced batches
       const EDIT_CONCURRENCY = 2;
       for (let i = 0; i < updatedResults.length; i += EDIT_CONCURRENCY) {
+        if (signal.aborted) break;
         const batchIndices = [];
         for (let j = i; j < Math.min(i + EDIT_CONCURRENCY, updatedResults.length); j++) {
           batchIndices.push(j);
         }
         await Promise.all(batchIndices.map(idx => processPageEdit(idx)));
         if (i + EDIT_CONCURRENCY < updatedResults.length) {
-          await delay(300);
+          await delay(300, signal).catch(() => { });
         }
       }
-      
-      setResults(updatedResults);
     } catch (err) {
       console.error(err);
       setError(formatErrorMessage(err, 'An error occurred while applying changes. Please try again.'));
     } finally {
+      // Keep every page that finished, even when stopped or partly failed
+      setResults(updatedResults);
+      if (failures.length > 0) {
+        const pages = failures.map(f => f.pageNumber).join(', ');
+        setError(`The change could not be applied to page${failures.length === 1 ? '' : 's'} ${pages}; the previous version was kept. ${failures[0].message}`);
+      }
       setIsProcessing(false);
+      endRun(controller);
     }
   };
 
   const handleDownload = (autoOpen = false, currentResults?: PageResult[]) => {
-    const dataToUse = currentResults || results;
+    // Only successfully converted pages are exported; failed/cancelled pages have no content
+    const dataToUse = (currentResults || results).filter(r => r.status === 'ok');
     if (dataToUse.length === 0) return;
 
-    // Extract title from the first line of the first page
+    // Extract title from the first line of the first page.
+    // Parsed with DOMParser (inert document) so model HTML never executes, then escaped on output.
     const firstPageHtml = dataToUse[0].htmlContent;
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = firstPageHtml;
-    const firstLine = tempDiv.innerText.trim().split('\n')[0] || 'Untitled Document';
-    const docTitle = firstLine.length > 100 ? firstLine.substring(0, 100) + '...' : firstLine;
+    const titleDoc = new DOMParser().parseFromString(firstPageHtml, 'text/html');
+    const firstBlock = titleDoc.body.querySelector('h1, h2, h3, h4, h5, h6, p, li');
+    const titleSource = (firstBlock?.textContent || titleDoc.body.textContent || '').trim();
+    const firstLine = titleSource.split('\n')[0].replace(/\s+/g, ' ').trim() || 'Untitled Document';
+    const docTitle = escapeHtml(firstLine.length > 100 ? firstLine.substring(0, 100) + '...' : firstLine);
 
     // Derive base filename without extension
     let baseFileName = customFileName.trim();
@@ -3160,31 +3347,17 @@ export default function App() {
       const cleanOriginal = originalFileName.replace(/\.pdf$/i, '').trim();
       baseFileName = `Accessible_${cleanOriginal || 'Document'}`;
     }
-    
+
     const htmlFileName = `${baseFileName}.html`;
     const pdfFileName = `${baseFileName}.pdf`;
 
-    // Process pages HTML replacing diagram placeholders with actual edited base64 images
+    // Process pages HTML replacing diagram placeholders with actual edited base64 images, then sanitize
     const processedPageHtmls = dataToUse.map(res => {
       let pageHtml = res.htmlContent;
       if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
-        res.diagrams.forEach(diag => {
-          const escapedAlt = diag.alt.replace(/"/g, '&quot;');
-          const imgHtml = `
-            <div class="inline-diagram-container" style="width: ${diag.width}%; margin-left: auto; margin-right: auto; margin-top: 30px; margin-bottom: 30px;">
-              <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-              ${diag.alt ? `
-              <div class="visual-desc" style="text-align: left; font-size: 0.9em; margin-top: 15px; padding: 15px; background-color: #f8f9fa; border-left: 5px solid #6c757d; border-radius: 4px;">
-                <strong style="display: block; margin-bottom: 5px; text-transform: uppercase; font-size: 0.75em; letter-spacing: 0.05em; color: #4a5568;">Visual Description:</strong>
-                <span style="color: #2d3748; line-height: 1.5;">${diag.alt}</span>
-              </div>` : ''}
-            </div>
-          `;
-          const placeholderRegex = new RegExp('<diagram-placeholder[^>]*id="' + diag.id + '"[^>]*>(?:.*?' + '<' + '/diagram-placeholder>)?', 'g');
-          pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
-        });
+        pageHtml = replaceDiagramPlaceholders<DiagramData>(pageHtml, res.diagrams, diag => renderDiagramHtml(diag, { selfStyled: true }));
       }
-      return { pageNumber: res.pageNumber, html: pageHtml, imageBase64: res.imageBase64 };
+      return { pageNumber: res.pageNumber, html: sanitizeHtml(pageHtml), imageBase64: escapeAttr(res.imageBase64) };
     });
 
     const isContinuous = noteLayoutFormat === 'continuous';
@@ -3229,7 +3402,7 @@ export default function App() {
                     <h1 class="doc-title">${docTitle}</h1>
                 </div>
                 ${originalFileBase64 ? `
-                <a href="${originalFileBase64}" download="${pdfFileName}" id="download-original-pdf-link" class="download-original-btn" title="Download Original PDF">
+                <a href="${escapeAttr(originalFileBase64)}" download="${escapeAttr(pdfFileName)}" id="download-original-pdf-link" class="download-original-btn" title="Download Original PDF">
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                     Original PDF
                 </a>
@@ -3258,7 +3431,7 @@ export default function App() {
                 `).join('')}
             </article>
             ` : `
-            ${processedPageHtmls.map(item => `
+            ${processedPageHtmls.map((item, idx) => `
                 <section id="section-anchor-${item.pageNumber}" aria-labelledby="page-title-${item.pageNumber}">
                     <h3 id="page-title-${item.pageNumber}">Page ${item.pageNumber}</h3>
                     ${conversionMode === 'side-by-side' ? `
@@ -3281,7 +3454,7 @@ export default function App() {
                         ${item.html}
                     </div>
                     `}
-                    ${item.pageNumber < dataToUse.length ? '<hr style="margin: 60px 0; border: 0; border-top: 1px solid #eee;">' : ''}
+                    ${idx < processedPageHtmls.length - 1 ? '<hr style="margin: 60px 0; border: 0; border-top: 1px solid #eee;">' : ''}
                 </section>
             `).join('')}
             `}
@@ -3370,44 +3543,47 @@ export default function App() {
               <HelpCircle className="w-4 h-4" />
               Documentation
             </button>
-            
+
             {step === 'results' && (
-            <div className="flex items-center gap-4">
-              <div className="flex flex-col items-end mr-4">
-                <label htmlFor="filename" className="text-[10px] font-bold uppercase tracking-widest text-stone-500 mb-1">File Name</label>
-                <input 
-                  id="filename"
-                  type="text" 
-                  placeholder="Enter file name..."
-                  value={customFileName}
-                  onChange={(e) => setCustomFileName(e.target.value)}
-                  className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-500/50 transition-colors w-48"
-                />
+              <div className="flex items-center gap-4">
+                <div className="flex flex-col items-end mr-4">
+                  <label htmlFor="filename" className="text-[10px] font-bold uppercase tracking-widest text-stone-500 mb-1">File Name</label>
+                  <input
+                    id="filename"
+                    type="text"
+                    placeholder="Enter file name..."
+                    value={customFileName}
+                    onChange={(e) => setCustomFileName(e.target.value)}
+                    className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-500/50 transition-colors w-48"
+                  />
+                </div>
+                <button
+                  onClick={() => {
+                    runControllerRef.current?.abort();
+                    setStep('upload');
+                    setResults([]);
+                    setPreviews([]);
+                    setManualSelections({});
+                    detectionWarningsRef.current = {};
+                    setDetectionWarnings({});
+                    setIsProcessing(false);
+                    setProgress({ current: 0, total: 0 });
+                    setCustomFileName('');
+                  }}
+                  className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-6 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
+                >
+                  Regenerate
+                </button>
+                <button
+                  onClick={() => handleDownload(false)}
+                  aria-label="Download converted HTML document"
+                  className="flex items-center gap-2 bg-white text-black px-6 py-2.5 rounded-full font-bold text-sm transition-all hover:scale-105 active:scale-95 shadow-xl shadow-white/10"
+                >
+                  <Download className="w-4 h-4" aria-hidden="true" />
+                  Download HTML
+                </button>
               </div>
-              <button
-                onClick={() => {
-                  setStep('upload');
-                  setResults([]);
-                  setPreviews([]);
-                  setManualSelections({});
-                  setIsProcessing(false);
-                  setProgress({ current: 0, total: 0 });
-                  setCustomFileName('');
-                }}
-                className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-6 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
-              >
-                Regenerate
-              </button>
-              <button
-                onClick={() => handleDownload(false)}
-                aria-label="Download converted HTML document"
-                className="flex items-center gap-2 bg-white text-black px-6 py-2.5 rounded-full font-bold text-sm transition-all hover:scale-105 active:scale-95 shadow-xl shadow-white/10"
-              >
-                <Download className="w-4 h-4" aria-hidden="true" />
-                Download HTML
-              </button>
-            </div>
-          )}
+            )}
           </div>
         </div>
       </header>
@@ -3431,8 +3607,8 @@ export default function App() {
                       }}
                       className={cn(
                         "px-8 py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2",
-                        customizeSubMode === 'inline' 
-                          ? "bg-white text-black shadow-lg" 
+                        customizeSubMode === 'inline'
+                          ? "bg-white text-black shadow-lg"
                           : "text-stone-400 hover:text-stone-200"
                       )}
                     >
@@ -3448,8 +3624,8 @@ export default function App() {
                       }}
                       className={cn(
                         "px-8 py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2",
-                        customizeSubMode === 'notes' 
-                          ? "bg-white text-black shadow-lg" 
+                        customizeSubMode === 'notes'
+                          ? "bg-white text-black shadow-lg"
                           : "text-stone-400 hover:text-stone-200"
                       )}
                     >
@@ -3470,7 +3646,7 @@ export default function App() {
                           className={cn(
                             "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
                             conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto'
-                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]"
                               : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
                           )}
                         >
@@ -3486,7 +3662,7 @@ export default function App() {
                           className={cn(
                             "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
                             conversionMode === 'inline-diagrams' && diagramDetectionMode === 'manual'
-                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]"
                               : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
                           )}
                         >
@@ -3503,8 +3679,8 @@ export default function App() {
                           }}
                           className={cn(
                             "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
-                            conversionMode === 'transcription' 
-                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                            conversionMode === 'transcription'
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]"
                               : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
                           )}
                         >
@@ -3518,8 +3694,8 @@ export default function App() {
                           }}
                           className={cn(
                             "px-8 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all border-2 flex items-center gap-2",
-                            conversionMode === 'side-by-side' 
-                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]" 
+                            conversionMode === 'side-by-side'
+                              ? "bg-emerald-400/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_rgba(52,211,153,0.15)]"
                               : "bg-white/5 text-stone-400 border-white/10 hover:bg-white/10 hover:border-white/20"
                           )}
                         >
@@ -3538,8 +3714,8 @@ export default function App() {
                       onClick={() => setNoteLayoutFormat('continuous')}
                       className={cn(
                         "flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
-                        noteLayoutFormat === 'continuous' 
-                          ? "bg-emerald-400 text-black shadow-md" 
+                        noteLayoutFormat === 'continuous'
+                          ? "bg-emerald-400 text-black shadow-md"
                           : "text-stone-400 hover:text-stone-200"
                       )}
                     >
@@ -3550,8 +3726,8 @@ export default function App() {
                       onClick={() => setNoteLayoutFormat('paginated')}
                       className={cn(
                         "flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
-                        noteLayoutFormat === 'paginated' 
-                          ? "bg-emerald-400 text-black shadow-md" 
+                        noteLayoutFormat === 'paginated'
+                          ? "bg-emerald-400 text-black shadow-md"
                           : "text-stone-400 hover:text-stone-200"
                       )}
                     >
@@ -3688,10 +3864,10 @@ export default function App() {
                     </div>
                   </div>
                 </div>
-                
+
                 <p className="text-stone-400 text-sm font-medium text-center max-w-lg leading-relaxed">
-                  {conversionMode === 'transcription' 
-                    ? "Strictly transcribes every word, formula, and symbol exactly as written in your notes, page by page, with full MathJax LaTeX precision and WCAG 2.2 AA accessibility." 
+                  {conversionMode === 'transcription'
+                    ? "Strictly transcribes every word, formula, and symbol exactly as written in your notes, page by page, with full MathJax LaTeX precision and WCAG 2.2 AA accessibility."
                     : conversionMode === 'side-by-side'
                       ? "Creates a two-column responsive layout with the original handwritten notes on the left and the accessible transcription on the right."
                       : diagramDetectionMode === 'auto'
@@ -3708,7 +3884,7 @@ export default function App() {
                 </button>
               </div>
 
-              <div 
+              <div
                 role="button"
                 tabIndex={0}
                 aria-label="Upload PDF lecture notes"
@@ -3723,10 +3899,10 @@ export default function App() {
                 }}
                 className="group relative border-2 border-dashed border-white/10 hover:border-emerald-500/50 bg-white/5 rounded-[40px] p-16 flex flex-col items-center justify-center cursor-pointer transition-all hover:bg-white/[0.07]"
               >
-                <input 
-                  type="file" 
-                  ref={fileInputRef} 
-                  className="hidden" 
+                <input
+                  type="file"
+                  ref={fileInputRef}
+                  className="hidden"
                   accept=".pdf"
                   aria-hidden="true"
                   onChange={(e) => {
@@ -3751,12 +3927,16 @@ export default function App() {
           {step === 'select' && (
             <div className="space-y-8">
               {isProcessing && diagramDetectionMode === 'auto' && (
-                <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-2xl p-4 flex items-center justify-between animate-pulse">
-                  <div className="flex items-center gap-3">
+                <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-2xl p-4 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3 animate-pulse">
                     <Loader2 className="w-4 h-4 text-emerald-500 animate-spin" />
                     <span className="text-xs font-bold uppercase tracking-widest text-emerald-400">AI is detecting diagrams...</span>
                   </div>
-                  <span className="text-xs font-black text-emerald-500">{progress.current} / {progress.total}</span>
+                  <div className="flex items-center gap-3">
+                    {renderWaitNotice()}
+                    <span className="text-xs font-black text-emerald-500">{progress.current} / {progress.total}</span>
+                    {renderStopButton()}
+                  </div>
                 </div>
               )}
               <div className="flex items-center justify-between">
@@ -3765,10 +3945,10 @@ export default function App() {
                     {conversionMode === 'inline-diagrams' ? 'Identify Diagrams' : 'Review Pages'}
                   </h2>
                   <p className="text-stone-500 mt-2">
-                    {conversionMode === 'inline-diagrams' 
-                      ? (diagramDetectionMode === 'auto' 
-                          ? 'AI will automatically detect diagrams. You can review and adjust them below.' 
-                          : 'Use the lasso or rectangle tool to select diagrams on each page.')
+                    {conversionMode === 'inline-diagrams'
+                      ? (diagramDetectionMode === 'auto'
+                        ? 'AI will automatically detect diagrams. You can review and adjust them below.'
+                        : 'Use the lasso or rectangle tool to select diagrams on each page.')
                       : 'Review the extracted pages before starting the transcription.'}
                   </p>
                 </div>
@@ -3786,7 +3966,10 @@ export default function App() {
                     <button
                       onClick={async () => {
                         const selections = await handleAutoDetectAll();
-                        await startConversion(selections);
+                        // null = stopped by the user: stay here to review what was found
+                        if (selections) {
+                          await startConversion(selections);
+                        }
                       }}
                       disabled={isProcessing}
                       className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-6 py-3 rounded-full font-bold text-sm transition-all border border-white/10"
@@ -3819,68 +4002,84 @@ export default function App() {
                   ))
                 ) : (
                   previews.map((preview) => (
-                  <div key={preview.pageNumber} className="bg-white/5 rounded-[32px] p-8 border border-white/10 space-y-6">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xl font-bold">Page {preview.pageNumber}</h3>
-                      <div className="flex items-center gap-4">
-                        {conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto' && (
-                          <button
-                            onClick={async () => {
-                              setIsProcessing(true);
-                              try {
-                                const compressed = await compressImage(
-                                  preview.imageBase64, 
-                                  1600, 
-                                  0.75
-                                );
-                                const imageBase64 = compressed.split(',')[1];
-                                const detections = await autoDetectDiagrams(imageBase64);
-                                setManualSelections(prev => ({
-                                  ...prev,
-                                  [preview.pageNumber]: detections
-                                }));
-                              } catch (err) {
-                                console.error(err);
-                                setError(formatErrorMessage(err, 'Failed to auto-detect diagrams on this page.'));
-                              } finally {
-                                setIsProcessing(false);
-                              }
-                            }}
-                            disabled={isProcessing}
-                            className="flex items-center gap-2 px-4 py-1.5 bg-white/5 hover:bg-white/10 text-xs font-bold uppercase tracking-widest rounded-lg border border-white/10 transition-all"
-                          >
-                            <Wand2 className={cn("w-3 h-3", isProcessing && "animate-spin")} />
-                            Auto-Detect Page
-                          </button>
-                        )}
-                        {conversionMode === 'inline-diagrams' && (
-                          <div className="text-xs font-black uppercase tracking-widest text-stone-500">
-                            {manualSelections[preview.pageNumber]?.length || 0} Selections
-                          </div>
-                        )}
+                    <div key={preview.pageNumber} className="bg-white/5 rounded-[32px] p-8 border border-white/10 space-y-6">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xl font-bold">Page {preview.pageNumber}</h3>
+                        <div className="flex items-center gap-4">
+                          {conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto' && (
+                            <button
+                              onClick={async () => {
+                                const controller = beginRun();
+                                setIsProcessing(true);
+                                try {
+                                  const compressed = await compressImage(
+                                    preview.imageBase64,
+                                    1600,
+                                    0.75
+                                  );
+                                  const imageBase64 = compressed.split(',')[1];
+                                  const detections = await autoDetectDiagrams(imageBase64, makeRequestOptions(controller.signal));
+                                  setManualSelections(prev => ({
+                                    ...prev,
+                                    [preview.pageNumber]: detections
+                                  }));
+                                  const remaining = { ...detectionWarningsRef.current };
+                                  delete remaining[preview.pageNumber];
+                                  detectionWarningsRef.current = remaining;
+                                  setDetectionWarnings(remaining);
+                                } catch (err) {
+                                  if (!isAbortError(err)) {
+                                    console.error(err);
+                                    setError(formatErrorMessage(err, 'Failed to auto-detect diagrams on this page.'));
+                                  }
+                                } finally {
+                                  setIsProcessing(false);
+                                  endRun(controller);
+                                }
+                              }}
+                              disabled={isProcessing}
+                              className="flex items-center gap-2 px-4 py-1.5 bg-white/5 hover:bg-white/10 text-xs font-bold uppercase tracking-widest rounded-lg border border-white/10 transition-all"
+                            >
+                              <Wand2 className={cn("w-3 h-3", isProcessing && "animate-spin")} />
+                              Auto-Detect Page
+                            </button>
+                          )}
+                          {conversionMode === 'inline-diagrams' && (
+                            <div className="text-xs font-black uppercase tracking-widest text-stone-500">
+                              {manualSelections[preview.pageNumber]?.length || 0} Selections
+                            </div>
+                          )}
+                        </div>
                       </div>
+                      {detectionWarnings[preview.pageNumber] && (
+                        <div role="alert" className="flex items-start gap-2 bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-xl px-4 py-3 text-xs">
+                          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" aria-hidden="true" />
+                          <span>
+                            Automatic diagram detection failed on this page: {detectionWarnings[preview.pageNumber]} Select diagrams manually or try Auto-Detect Page again.
+                          </span>
+                        </div>
+                      )}
+                      {conversionMode === 'inline-diagrams' ? (
+                        <ManualDiagramSelector
+                          pageImage={preview.imageBase64}
+                          selections={manualSelections[preview.pageNumber] || []}
+                          onUpdate={(newSelections) => {
+                            setManualSelections(prev => ({
+                              ...prev,
+                              [preview.pageNumber]: newSelections
+                            }));
+                          }}
+                          onError={(err) => setError(err)}
+                        />
+                      ) : (
+                        <div className="relative aspect-[3/4] overflow-hidden rounded-2xl border border-white/10">
+                          <img src={preview.imageBase64} alt={`Page ${preview.pageNumber}`} className="w-full h-full object-contain" />
+                        </div>
+                      )}
                     </div>
-                    {conversionMode === 'inline-diagrams' ? (
-                      <ManualDiagramSelector 
-                        pageImage={preview.imageBase64}
-                        selections={manualSelections[preview.pageNumber] || []}
-                        onUpdate={(newSelections) => {
-                          setManualSelections(prev => ({
-                            ...prev,
-                            [preview.pageNumber]: newSelections
-                          }));
-                        }}
-                        onError={(err) => setError(err)}
-                      />
-                    ) : (
-                      <div className="relative aspect-[3/4] overflow-hidden rounded-2xl border border-white/10">
-                        <img src={preview.imageBase64} alt={`Page ${preview.pageNumber}`} className="w-full h-full object-contain" />
-                      </div>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
+                  ))
+                )}
+              </div>
 
               <div className="flex justify-center pt-8">
                 <button
@@ -3946,7 +4145,9 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-6">
+                    <div className="flex items-center gap-6 flex-wrap">
+                      {renderWaitNotice()}
+                      {isProcessing && renderStopButton()}
                       <div className="flex items-center gap-2 text-stone-300 bg-black/40 px-3.5 py-1.5 rounded-full border border-white/10">
                         <Clock className="w-3.5 h-3.5 text-emerald-400" />
                         <span className="text-xs font-mono font-bold">
@@ -3967,7 +4168,7 @@ export default function App() {
 
                   {/* Progress Line */}
                   <div className="w-full h-1.5 bg-white/5 rounded-full overflow-hidden">
-                    <div 
+                    <div
                       className={cn(
                         "h-full transition-all duration-300 ease-out",
                         error ? "bg-red-500" : processingPhase === 'cleaning' ? "bg-amber-400" : "bg-emerald-400"
@@ -3983,8 +4184,10 @@ export default function App() {
                         Pages:
                       </span>
                       {previews.map((p) => {
-                        const isDone = results.some(r => r.pageNumber === p.pageNumber);
-                        const isStreaming = Boolean(streamingTexts[p.pageNumber]) && !isDone;
+                        const pageResult = results.find(r => r.pageNumber === p.pageNumber);
+                        const isDone = pageResult?.status === 'ok';
+                        const isFailed = Boolean(pageResult) && !isDone;
+                        const isStreaming = Boolean(streamingTexts[p.pageNumber]) && !pageResult;
                         const isSelected = p.pageNumber === activeStreamingPage;
 
                         return (
@@ -3992,21 +4195,25 @@ export default function App() {
                             key={p.pageNumber}
                             type="button"
                             onClick={() => setActiveStreamingPage(p.pageNumber)}
+                            aria-label={`Page ${p.pageNumber}${isDone ? ', done' : isFailed ? (pageResult?.status === 'cancelled' ? ', cancelled' : ', failed') : isStreaming ? ', streaming' : ', queued'}`}
                             className={cn(
                               "flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap border cursor-pointer",
-                              isSelected 
-                                ? "bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(52,211,153,0.2)] ring-1 ring-emerald-400/40" 
+                              isSelected
+                                ? "bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(52,211,153,0.2)] ring-1 ring-emerald-400/40"
                                 : isDone
                                   ? "bg-white/5 border-emerald-500/30 text-stone-300 hover:bg-white/10"
-                                  : isStreaming
-                                    ? "bg-amber-500/10 border-amber-400/40 text-amber-300 animate-pulse"
-                                    : "bg-white/[0.03] border-white/10 text-stone-500 hover:text-stone-300"
+                                  : isFailed
+                                    ? "bg-red-500/10 border-red-500/30 text-red-300 hover:bg-red-500/20"
+                                    : isStreaming
+                                      ? "bg-amber-500/10 border-amber-400/40 text-amber-300 animate-pulse"
+                                      : "bg-white/[0.03] border-white/10 text-stone-500 hover:text-stone-300"
                             )}
                           >
                             <span>Page {p.pageNumber}</span>
                             {isDone && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                            {isFailed && <AlertCircle className="w-3.5 h-3.5 text-red-400" />}
                             {isStreaming && <Zap className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />}
-                            {!isDone && !isStreaming && <Clock className="w-3.5 h-3.5 text-stone-600" />}
+                            {!pageResult && !isStreaming && <Clock className="w-3.5 h-3.5 text-stone-600" />}
                           </button>
                         );
                       })}
@@ -4018,7 +4225,7 @@ export default function App() {
                     const activePreview = previews.find(p => p.pageNumber === activeStreamingPage) || previews[0];
                     const activePageNum = activePreview?.pageNumber || 1;
                     const pageText = streamingTexts[activePageNum] || '';
-                    const isPageDone = results.some(r => r.pageNumber === activePageNum);
+                    const isPageDone = results.some(r => r.pageNumber === activePageNum && r.status === 'ok');
 
                     return (
                       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 w-full items-stretch">
@@ -4037,10 +4244,10 @@ export default function App() {
                           </div>
                           <div className="flex-1 flex items-center justify-center overflow-auto max-h-[620px] rounded-2xl bg-black/60 p-3 border border-white/5">
                             {activePreview ? (
-                              <img 
-                                src={activePreview.imageBase64} 
-                                alt={`Original Page ${activePageNum}`} 
-                                className="max-h-[580px] w-auto max-w-full object-contain rounded-xl shadow-2xl" 
+                              <img
+                                src={activePreview.imageBase64}
+                                alt={`Original Page ${activePageNum}`}
+                                className="max-h-[580px] w-auto max-w-full object-contain rounded-xl shadow-2xl"
                               />
                             ) : (
                               <div className="text-stone-500 text-xs">No preview available</div>
@@ -4082,8 +4289,8 @@ export default function App() {
                                 onClick={() => setProcessingStreamTab('rendered')}
                                 className={cn(
                                   "px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer",
-                                  processingStreamTab === 'rendered' 
-                                    ? "bg-emerald-400 text-black shadow-sm font-black" 
+                                  processingStreamTab === 'rendered'
+                                    ? "bg-emerald-400 text-black shadow-sm font-black"
                                     : "text-stone-400 hover:text-white"
                                 )}
                               >
@@ -4094,8 +4301,8 @@ export default function App() {
                                 onClick={() => setProcessingStreamTab('raw')}
                                 className={cn(
                                   "px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer",
-                                  processingStreamTab === 'raw' 
-                                    ? "bg-emerald-400 text-black shadow-sm font-black" 
+                                  processingStreamTab === 'raw'
+                                    ? "bg-emerald-400 text-black shadow-sm font-black"
                                     : "text-stone-400 hover:text-white"
                                 )}
                               >
@@ -4107,9 +4314,9 @@ export default function App() {
                           <div className="flex-1 overflow-auto max-h-[620px] rounded-2xl bg-black/60 p-5 border border-white/5">
                             {pageText ? (
                               processingStreamTab === 'rendered' ? (
-                                <LiveStreamingPreview 
-                                  html={pageText} 
-                                  isComplete={isPageDone} 
+                                <LiveStreamingPreview
+                                  html={pageText}
+                                  isComplete={isPageDone}
                                 />
                               ) : (
                                 <pre className="font-mono text-xs text-emerald-300/90 whitespace-pre-wrap break-all leading-relaxed">
@@ -4177,8 +4384,8 @@ export default function App() {
                                   Waiting for processing pipeline to begin Page {activePageNum}...
                                 </p>
                                 <p className="text-xs text-stone-600 max-w-xs">
-                                  {speedPreset === 'turbo' 
-                                    ? 'Running high-concurrency single-pass worker pool.' 
+                                  {speedPreset === 'turbo'
+                                    ? 'Running high-concurrency single-pass worker pool.'
                                     : 'Processing pages through dual-pass accessibility audit pipeline.'}
                                 </p>
                               </div>
@@ -4193,8 +4400,8 @@ export default function App() {
                   <div className="flex items-center justify-between text-[11px] text-stone-500 px-2 pt-2 border-t border-white/5">
                     <span className="flex items-center gap-1.5">
                       <Zap className="w-3.5 h-3.5 text-amber-400" />
-                      {speedPreset === 'turbo' 
-                        ? 'Turbo Mode active: Single-pass WCAG AA generation, MathJax latex preservation, 3 concurrent pages.' 
+                      {speedPreset === 'turbo'
+                        ? 'Turbo Mode active: Single-pass WCAG AA generation, MathJax latex preservation, 3 concurrent pages.'
                         : 'Quality Mode active: Dual-pass verification with post-transcription accessibility remediation.'}
                     </span>
                     <span>
@@ -4228,7 +4435,7 @@ export default function App() {
                       Switch to Gemini 3.1 Flash Lite
                     </button>
                   )}
-                  <button 
+                  <button
                     type="button"
                     onClick={() => setError(null)}
                     className="text-xs font-black text-stone-400 hover:text-white uppercase tracking-widest hover:underline transition-colors"
@@ -4252,10 +4459,10 @@ export default function App() {
                   </div>
                   <h2 className="text-3xl font-bold tracking-tight">Output Preview</h2>
                   <span className="px-4 py-1.5 bg-emerald-500/10 border border-emerald-500/20 rounded-full text-[10px] font-black uppercase tracking-widest text-emerald-400 shadow-[0_0_15px_rgba(52,211,153,0.1)]">
-                    {conversionMode === 'transcription' 
-                      ? 'Page by Page' 
-                      : diagramDetectionMode === 'auto' 
-                        ? 'Inline Diagrams (Auto)' 
+                    {conversionMode === 'transcription'
+                      ? 'Page by Page'
+                      : diagramDetectionMode === 'auto'
+                        ? 'Inline Diagrams (Auto)'
                         : 'Inline Diagrams (Manual)'}
                   </span>
                   <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 bg-white/5 border border-white/10 rounded-full text-[10px] font-bold text-stone-300 uppercase tracking-widest">
@@ -4292,48 +4499,86 @@ export default function App() {
                   </div>
 
                   <div className="flex bg-white/5 p-1.5 rounded-full border border-white/10" role="group" aria-label="View mode">
-                  <button
-                    aria-pressed={viewMode === 'preview'}
-                    onClick={() => setViewMode('preview')}
-                    className={cn(
-                      "flex items-center gap-2 px-8 py-2.5 rounded-full text-sm font-bold uppercase tracking-widest transition-all",
-                      viewMode === 'preview' ? "bg-white text-black shadow-lg" : "text-stone-500 hover:text-stone-300"
-                    )}
-                  >
-                    <Eye className="w-4 h-4" aria-hidden="true" />
-                    Preview
-                  </button>
-                  <button
-                    aria-pressed={viewMode === 'code'}
-                    onClick={() => setViewMode('code')}
-                    className={cn(
-                      "flex items-center gap-2 px-8 py-2.5 rounded-full text-sm font-bold uppercase tracking-widest transition-all",
-                      viewMode === 'code' ? "bg-white text-black shadow-lg" : "text-stone-500 hover:text-stone-300"
-                    )}
-                  >
-                    <Code className="w-4 h-4" aria-hidden="true" />
-                    Note HTML
-                  </button>
-                  <div className="w-px h-8 bg-white/10 mx-2" />
-                  <button
-                    onClick={() => setShowFullPreview(true)}
-                    className="flex items-center gap-2 px-8 py-2.5 rounded-full text-sm font-bold uppercase tracking-widest transition-all text-stone-500 hover:text-stone-300 hover:bg-white/5"
-                  >
-                    <Maximize2 className="w-4 h-4" aria-hidden="true" />
-                    Preview All
-                  </button>
+                    <button
+                      aria-pressed={viewMode === 'preview'}
+                      onClick={() => setViewMode('preview')}
+                      className={cn(
+                        "flex items-center gap-2 px-8 py-2.5 rounded-full text-sm font-bold uppercase tracking-widest transition-all",
+                        viewMode === 'preview' ? "bg-white text-black shadow-lg" : "text-stone-500 hover:text-stone-300"
+                      )}
+                    >
+                      <Eye className="w-4 h-4" aria-hidden="true" />
+                      Preview
+                    </button>
+                    <button
+                      aria-pressed={viewMode === 'code'}
+                      onClick={() => setViewMode('code')}
+                      className={cn(
+                        "flex items-center gap-2 px-8 py-2.5 rounded-full text-sm font-bold uppercase tracking-widest transition-all",
+                        viewMode === 'code' ? "bg-white text-black shadow-lg" : "text-stone-500 hover:text-stone-300"
+                      )}
+                    >
+                      <Code className="w-4 h-4" aria-hidden="true" />
+                      Note HTML
+                    </button>
+                    <div className="w-px h-8 bg-white/10 mx-2" />
+                    <button
+                      onClick={() => setShowFullPreview(true)}
+                      className="flex items-center gap-2 px-8 py-2.5 rounded-full text-sm font-bold uppercase tracking-widest transition-all text-stone-500 hover:text-stone-300 hover:bg-white/5"
+                    >
+                      <Maximize2 className="w-4 h-4" aria-hidden="true" />
+                      Preview All
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            {/* Styling Options Toggle */}
+              {/* Failed / cancelled pages summary with a one-click retry */}
+              {(() => {
+                const notOk = results.filter(r => r.status !== 'ok');
+                if (notOk.length === 0 && !isProcessing) return null;
+                return (
+                  <div className={cn(
+                    "flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-3xl p-6 border",
+                    notOk.length > 0 ? "bg-red-500/10 border-red-500/20" : "bg-white/5 border-white/10"
+                  )}>
+                    <div className="flex items-center gap-3">
+                      {notOk.length > 0 ? (
+                        <AlertCircle className="w-5 h-5 text-red-400 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <Loader2 className="w-5 h-5 text-emerald-400 animate-spin shrink-0" aria-hidden="true" />
+                      )}
+                      <p className="text-sm font-medium text-stone-200">
+                        {notOk.length > 0
+                          ? `${notOk.length} page${notOk.length === 1 ? '' : 's'} not converted (${notOk.map(r => r.pageNumber).join(', ')}). They are left out of the download until converted.`
+                          : 'Working…'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      {renderWaitNotice()}
+                      {isProcessing ? renderStopButton() : (
+                        <button
+                          type="button"
+                          onClick={() => startConversion(undefined, undefined, { onlyPages: notOk.map(r => r.pageNumber) })}
+                          className="flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white px-5 py-2.5 rounded-full font-bold text-xs uppercase tracking-wider transition-all border border-white/10"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                          Retry failed pages
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Styling Options Toggle */}
               <div className="flex justify-end">
                 <button
                   onClick={() => setShowStylingPanel(!showStylingPanel)}
                   className={cn(
                     "flex items-center gap-2 px-6 py-2 rounded-full text-[10px] font-black uppercase tracking-widest transition-all border",
-                    showStylingPanel 
-                      ? "bg-indigo-500 text-white border-indigo-400 shadow-lg shadow-indigo-500/20" 
+                    showStylingPanel
+                      ? "bg-indigo-500 text-white border-indigo-400 shadow-lg shadow-indigo-500/20"
                       : "bg-white/5 text-stone-500 border-white/10 hover:bg-white/10"
                   )}
                 >
@@ -4343,9 +4588,9 @@ export default function App() {
               </div>
 
               {showStylingPanel && (
-                <StylingPanel 
-                  options={stylingOptions} 
-                  onUpdate={(updates) => setStylingOptions(prev => ({ ...prev, ...updates }))} 
+                <StylingPanel
+                  options={stylingOptions}
+                  onUpdate={(updates) => setStylingOptions(prev => ({ ...prev, ...updates }))}
                 />
               )}
 
@@ -4422,13 +4667,52 @@ export default function App() {
                     </div>
                   ))
                 ) : (
-                  results.map((res) => (
+                  results.map((res) => res.status !== 'ok' ? (
+                    // Failed or cancelled page: error card with a per-page retry
+                    <div
+                      key={res.pageNumber}
+                      role="group"
+                      aria-label={`Page ${res.pageNumber} ${res.status === 'cancelled' ? 'cancelled' : 'failed'}`}
+                      className={cn(
+                        "rounded-[48px] p-12 border flex flex-col md:flex-row gap-8 items-start",
+                        res.status === 'cancelled' ? "bg-white/5 border-white/10" : "bg-red-500/10 border-red-500/20"
+                      )}
+                    >
+                      <img
+                        src={res.imageBase64}
+                        alt={`Original page ${res.pageNumber}`}
+                        className="w-40 aspect-[3/4] object-cover rounded-2xl border border-white/10 opacity-80 shrink-0"
+                      />
+                      <div className="flex-1 space-y-4">
+                        <div className="flex items-center gap-3">
+                          <AlertCircle className={cn("w-5 h-5", res.status === 'cancelled' ? "text-stone-400" : "text-red-400")} aria-hidden="true" />
+                          <h3 className="text-xl font-bold">
+                            Page {res.pageNumber}: {res.status === 'cancelled' ? 'Cancelled' : 'Conversion failed'}
+                          </h3>
+                        </div>
+                        <p className={cn("text-sm leading-relaxed", res.status === 'cancelled' ? "text-stone-400" : "text-red-200/90")}>
+                          {res.error || (res.status === 'cancelled' ? 'This page was not converted because the run was stopped.' : 'This page could not be converted.')}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={isProcessing}
+                          onClick={() => startConversion(undefined, undefined, { onlyPages: [res.pageNumber] })}
+                          className="flex items-center gap-2 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white px-5 py-2.5 rounded-full font-bold text-xs uppercase tracking-wider transition-all border border-white/10"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                          Retry page {res.pageNumber}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
                     <div key={res.pageNumber} className="relative space-y-12 bg-white/5 rounded-[48px] p-16 border border-white/10">
                       {isProcessing && (
                         <div className="absolute inset-0 z-10 bg-black/40 backdrop-blur-[2px] rounded-[48px] flex items-center justify-center">
                           <div className="flex flex-col items-center gap-4">
                             <Loader2 className="w-12 h-12 text-emerald-500 animate-spin" />
                             <span className="text-xs font-black uppercase tracking-widest text-white">Updating Page {res.pageNumber}...</span>
+                            {renderWaitNotice()}
+                            {renderStopButton()}
                           </div>
                         </div>
                       )}
@@ -4436,146 +4720,151 @@ export default function App() {
                         "grid grid-cols-1 gap-16 items-start",
                         (conversionMode === 'transcription' || conversionMode === 'side-by-side') ? "lg:grid-cols-12" : "lg:grid-cols-1"
                       )}>
-                      {/* Original Thumbnail (Reference) - Only show in transcription or side-by-side mode */}
-                      {(conversionMode === 'transcription' || conversionMode === 'side-by-side') && (
-                        <div className="lg:col-span-4 space-y-6">
-                          <div className="sticky top-48">
-                            <div className="relative aspect-[3/4] overflow-hidden rounded-[32px] border-4 border-white/10 shadow-2xl">
-                              <img 
-                                src={res.imageBase64} 
-                                alt={`Original page ${res.pageNumber}`} 
-                                className="w-full h-full object-cover opacity-90 hover:opacity-100 transition-opacity"
-                              />
-                              <div className="absolute top-6 left-6 bg-black/80 backdrop-blur-md px-4 py-2 rounded-full border border-white/20">
-                                <span className="text-xs font-black uppercase tracking-widest">Original Page {res.pageNumber}</span>
-                              </div>
-                            </div>
-                            <div className="mt-8 p-6 bg-white/5 rounded-3xl border border-white/10">
-                              <h4 className="text-xs font-black uppercase tracking-[0.2em] text-stone-500 mb-4">Accessibility Status</h4>
-                              <div className="flex items-center gap-3">
-                                {res.accessibilityIssues.length === 0 ? (
-                                  <span className="flex items-center gap-2 px-4 py-2 bg-emerald-500/10 text-emerald-500 text-xs font-black uppercase tracking-widest rounded-full border border-emerald-500/20">
-                                    <CheckCircle2 className="w-4 h-4" />
-                                    WCAG AA Pass
-                                  </span>
-                                ) : (
-                                  <span className={cn(
-                                    "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest rounded-full border",
-                                    res.accessibilityIssues.some(i => i.type === 'error') 
-                                      ? "bg-red-500/10 text-red-500 border-red-500/20" 
-                                      : "bg-amber-500/10 text-amber-500 border-amber-500/20"
-                                  )}>
-                                    <AlertCircle className="w-4 h-4" />
-                                    {res.accessibilityIssues.length} Alerts
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Preview (Full Width Content) */}
-                      <div className={cn(
-                        "space-y-8",
-                        (conversionMode === 'transcription' || conversionMode === 'side-by-side') ? "lg:col-span-8" : "lg:col-span-12 max-w-4xl mx-auto w-full"
-                      )}>
-                        <div className="flex items-center justify-between">
-                          <h3 className="text-xl font-bold">Page {res.pageNumber}</h3>
-                          <div className="flex items-center gap-3">
-                            <button
-                              onClick={() => {
-                                if (pageRequestingChanges === res.pageNumber) {
-                                  setPageRequestingChanges(null);
-                                } else {
-                                  setPageRequestingChanges(res.pageNumber);
-                                }
-                              }}
-                              className={cn(
-                                "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest rounded-full border transition-all",
-                                pageRequestingChanges === res.pageNumber
-                                  ? "bg-indigo-500 text-white border-indigo-400"
-                                  : "bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white border-white/10"
-                              )}
-                            >
-                              <Wand2 className="w-4 h-4" />
-                              Ask AI
-                            </button>
-                            <button
-                              onClick={() => {
-                                setEditingPage(res.pageNumber);
-                                setEditingHtml(res.htmlContent);
-                                setIsEditingModalOpen(true);
-                              }}
-                              className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white text-xs font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
-                            >
-                              <Edit3 className="w-4 h-4" />
-                              Edit HTML
-                            </button>
-                            <button
-                              onClick={() => {
-                                let pageHtml = res.htmlContent;
-                                if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
-                                  res.diagrams.forEach(diag => {
-                                    const escapedAlt = diag.alt.replace(/"/g, '&quot;');
-                                    const imgHtml = `
-                                      <div class="inline-diagram-container" style="width: ${diag.width}%; margin-left: auto; margin-right: auto; margin-top: 30px; margin-bottom: 30px;">
-                                        <img src="${diag.editedBase64}" alt="${escapedAlt}" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-                                        ${diag.alt ? `
-                                        <div class="visual-desc" style="text-align: left; font-size: 0.9em; margin-top: 15px; padding: 15px; background-color: #f8f9fa; border-left: 5px solid #6c757d; border-radius: 4px;">
-                                          <strong style="display: block; margin-bottom: 5px; text-transform: uppercase; font-size: 0.75em; letter-spacing: 0.05em; color: #4a5568;">Visual Description:</strong>
-                                          <span style="color: #2d3748; line-height: 1.5;">${diag.alt}</span>
-                                        </div>` : ''}
-                                      </div>
-                                    `;
-                                    const placeholderRegex = new RegExp('<diagram-placeholder[^>]*id="' + diag.id + '"[^>]*>(?:.*?' + '<' + '/diagram-placeholder>)?', 'g');
-                                    pageHtml = pageHtml.replace(placeholderRegex, imgHtml);
-                                  });
-                                }
-                                navigator.clipboard.writeText(pageHtml);
-                              }}
-                              className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white text-xs font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
-                            >
-                              <Copy className="w-4 h-4" />
-                              Copy HTML
-                            </button>
-                          </div>
-                        </div>
-
-                        {pageRequestingChanges === res.pageNumber && (
-                          <div className="animate-in fade-in slide-in-from-top-4 duration-300">
-                            <div className="bg-indigo-500/10 border border-indigo-500/20 rounded-[32px] p-8 mb-8">
-                              <div className="flex items-center justify-between mb-6">
-                                <div className="flex items-center gap-3">
-                                  <Wand2 className="w-5 h-5 text-indigo-500" />
-                                  <h4 className="text-lg font-bold text-white">Refine Page {res.pageNumber}</h4>
+                        {/* Original Thumbnail (Reference) - Only show in transcription or side-by-side mode */}
+                        {(conversionMode === 'transcription' || conversionMode === 'side-by-side') && (
+                          <div className="lg:col-span-4 space-y-6">
+                            <div className="sticky top-48">
+                              <div className="relative aspect-[3/4] overflow-hidden rounded-[32px] border-4 border-white/10 shadow-2xl">
+                                <img
+                                  src={res.imageBase64}
+                                  alt={`Original page ${res.pageNumber}`}
+                                  className="w-full h-full object-cover opacity-90 hover:opacity-100 transition-opacity"
+                                />
+                                <div className="absolute top-6 left-6 bg-black/80 backdrop-blur-md px-4 py-2 rounded-full border border-white/20">
+                                  <span className="text-xs font-black uppercase tracking-widest">Original Page {res.pageNumber}</span>
                                 </div>
-                                <button 
-                                  onClick={() => setPageRequestingChanges(null)}
-                                  className="text-stone-500 hover:text-white transition-colors"
-                                >
-                                  <X className="w-5 h-5" />
-                                </button>
                               </div>
-                              <RequestChangesSection 
-                                isProcessing={isProcessing} 
-                                totalPages={results.length}
-                                initialPage={res.pageNumber}
-                                compact={true}
-                                onApplyChanges={(request, pageNumber) => {
-                                  handleApplyChanges(request, pageNumber);
-                                  setPageRequestingChanges(null);
-                                }} 
-                              />
+                              <div className="mt-8 p-6 bg-white/5 rounded-3xl border border-white/10">
+                                <h4 className="text-xs font-black uppercase tracking-[0.2em] text-stone-500 mb-4">Accessibility Status</h4>
+                                <div className="flex items-center gap-3">
+                                  {res.accessibilityIssues.length === 0 ? (
+                                    <span className="flex items-center gap-2 px-4 py-2 bg-emerald-500/10 text-emerald-500 text-xs font-black uppercase tracking-widest rounded-full border border-emerald-500/20">
+                                      <CheckCircle2 className="w-4 h-4" />
+                                      WCAG AA Pass
+                                    </span>
+                                  ) : (
+                                    <span className={cn(
+                                      "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest rounded-full border",
+                                      res.accessibilityIssues.some(i => i.type === 'error')
+                                        ? "bg-red-500/10 text-red-500 border-red-500/20"
+                                        : "bg-amber-500/10 text-amber-500 border-amber-500/20"
+                                    )}>
+                                      <AlertCircle className="w-4 h-4" />
+                                      {res.accessibilityIssues.length} Alerts
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
                             </div>
                           </div>
                         )}
 
-                        <div className="bg-white rounded-[40px] overflow-hidden text-black min-h-[1000px] shadow-[0_0_100px_rgba(0,0,0,0.5)]">
-                          {viewMode === 'preview' ? (
-                            <div className="p-16">
-                              <style>{getTemplateCss(stylingOptions)}</style>
-                              <style>{`
+                        {/* Preview (Full Width Content) */}
+                        <div className={cn(
+                          "space-y-8",
+                          (conversionMode === 'transcription' || conversionMode === 'side-by-side') ? "lg:col-span-8" : "lg:col-span-12 max-w-4xl mx-auto w-full"
+                        )}>
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-xl font-bold">Page {res.pageNumber}</h3>
+                            <div className="flex items-center gap-3">
+                              <button
+                                onClick={() => {
+                                  if (pageRequestingChanges === res.pageNumber) {
+                                    setPageRequestingChanges(null);
+                                  } else {
+                                    setPageRequestingChanges(res.pageNumber);
+                                  }
+                                }}
+                                className={cn(
+                                  "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest rounded-full border transition-all",
+                                  pageRequestingChanges === res.pageNumber
+                                    ? "bg-indigo-500 text-white border-indigo-400"
+                                    : "bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white border-white/10"
+                                )}
+                              >
+                                <Wand2 className="w-4 h-4" />
+                                Ask AI
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setEditingPage(res.pageNumber);
+                                  setEditingHtml(res.htmlContent);
+                                  setIsEditingModalOpen(true);
+                                }}
+                                className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white text-xs font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                                Edit HTML
+                              </button>
+                              <button
+                                onClick={() => {
+                                  let pageHtml = res.htmlContent;
+                                  if (conversionMode === 'inline-diagrams' && res.diagrams && res.diagrams.length > 0) {
+                                    pageHtml = replaceDiagramPlaceholders<DiagramData>(pageHtml, res.diagrams, diag => renderDiagramHtml(diag, { selfStyled: true }));
+                                  }
+                                  navigator.clipboard.writeText(sanitizeHtml(pageHtml));
+                                }}
+                                className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white text-xs font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                              >
+                                <Copy className="w-4 h-4" />
+                                Copy HTML
+                              </button>
+                            </div>
+                          </div>
+
+                          {(res.warnings?.length || res.diagrams.some(d => d.needsReview)) ? (
+                            <div role="status" className="bg-amber-500/10 border border-amber-500/30 rounded-2xl px-5 py-4 space-y-2">
+                              <div className="flex items-center gap-2 text-amber-300 text-[10px] font-black uppercase tracking-widest">
+                                <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
+                                Check this page
+                                {res.diagrams.some(d => d.needsReview) && (
+                                  <span className="ml-2 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-200">
+                                    {res.diagrams.filter(d => d.needsReview).length} diagram{res.diagrams.filter(d => d.needsReview).length === 1 ? '' : 's'} need review
+                                  </span>
+                                )}
+                              </div>
+                              {res.warnings && res.warnings.length > 0 && (
+                                <ul className="list-disc pl-5 text-xs text-amber-100/90 space-y-1">
+                                  {res.warnings.map((w, wIdx) => <li key={wIdx}>{w}</li>)}
+                                </ul>
+                              )}
+                            </div>
+                          ) : null}
+
+                          {pageRequestingChanges === res.pageNumber && (
+                            <div className="animate-in fade-in slide-in-from-top-4 duration-300">
+                              <div className="bg-indigo-500/10 border border-indigo-500/20 rounded-[32px] p-8 mb-8">
+                                <div className="flex items-center justify-between mb-6">
+                                  <div className="flex items-center gap-3">
+                                    <Wand2 className="w-5 h-5 text-indigo-500" />
+                                    <h4 className="text-lg font-bold text-white">Refine Page {res.pageNumber}</h4>
+                                  </div>
+                                  <button
+                                    onClick={() => setPageRequestingChanges(null)}
+                                    className="text-stone-500 hover:text-white transition-colors"
+                                  >
+                                    <X className="w-5 h-5" />
+                                  </button>
+                                </div>
+                                <RequestChangesSection
+                                  isProcessing={isProcessing}
+                                  totalPages={results.length}
+                                  initialPage={res.pageNumber}
+                                  compact={true}
+                                  onApplyChanges={(request, pageNumber) => {
+                                    handleApplyChanges(request, pageNumber);
+                                    setPageRequestingChanges(null);
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="bg-white rounded-[40px] overflow-hidden text-black min-h-[1000px] shadow-[0_0_100px_rgba(0,0,0,0.5)]">
+                            {viewMode === 'preview' ? (
+                              <div className="p-16">
+                                <style>{getTemplateCss(stylingOptions)}</style>
+                                <style>{`
                                 .visual-desc {
                                   background-color: #f8f9fa !important;
                                   border-left: 4px solid #6c757d !important;
@@ -4585,60 +4874,60 @@ export default function App() {
                                   color: #4a5568 !important;
                                 }
                               `}</style>
-                              {conversionMode === 'inline-diagrams' ? (
-                                // Render content with interactive diagram editors
-                                res.htmlContent.split(new RegExp('(<diagram-placeholder[^>]*>.*?</diagram-placeholder>|<diagram-placeholder[^>]*/>)', 'g')).map((part, idx) => {
-                                  const match = part.match(/id="([^"]+)"/);
-                                  if (match) {
-                                    const diagId = match[1];
-                                    const diagram = res.diagrams.find(d => d.id === diagId);
-                                    if (diagram) {
-                                      return (
-                                        <DiagramEditor 
-                                          key={diagId} 
-                                          diagram={diagram} 
-                                          onUpdate={(updates) => {
-                                            setResults(prev => prev.map(p => 
-                                              p.pageNumber === res.pageNumber 
-                                                ? { 
-                                                    ...p, 
-                                                    diagrams: p.diagrams.map(d => d.id === diagId ? { ...d, ...updates } : d) 
-                                                  } 
-                                                : p
-                                            ));
-                                          }}
-                                        />
-                                      );
+                                {conversionMode === 'inline-diagrams' ? (
+                                  // Render content with interactive diagram editors (model HTML sanitized first)
+                                  splitByPlaceholders(sanitizeHtml(res.htmlContent)).map((part, idx) => {
+                                    if (part.type === 'diagram') {
+                                      const diagId = part.id;
+                                      const diagram = res.diagrams.find(d => d.id === diagId);
+                                      if (diagram) {
+                                        return (
+                                          <DiagramEditor
+                                            key={diagId}
+                                            diagram={diagram}
+                                            onUpdate={(updates) => {
+                                              setResults(prev => prev.map(p =>
+                                                p.pageNumber === res.pageNumber
+                                                  ? {
+                                                    ...p,
+                                                    diagrams: p.diagrams.map(d => d.id === diagId ? { ...d, ...updates } : d)
+                                                  }
+                                                  : p
+                                              ));
+                                            }}
+                                          />
+                                        );
+                                      }
+                                      return null;
                                     }
-                                  }
-                                  return <div key={idx} className="prose prose-stone max-w-none" dangerouslySetInnerHTML={{ __html: part }} />;
-                                })
-                              ) : (
-                                <div 
-                                  className="prose prose-stone max-w-none"
-                                  dangerouslySetInnerHTML={{ __html: res.htmlContent }} 
-                                />
-                              )}
-                            </div>
-                          ) : (
-                            <div className="bg-stone-950 p-12 h-full min-h-[1000px] overflow-auto">
-                              <pre className="text-emerald-500 text-base font-mono leading-relaxed">
-                                <code>{res.htmlContent}</code>
-                              </pre>
-                            </div>
-                          )}
+                                    return <div key={idx} className="prose prose-stone max-w-none" dangerouslySetInnerHTML={{ __html: sanitizeHtml(part.html) }} />;
+                                  })
+                                ) : (
+                                  <div
+                                    className="prose prose-stone max-w-none"
+                                    dangerouslySetInnerHTML={{ __html: sanitizeHtml(res.htmlContent) }}
+                                  />
+                                )}
+                              </div>
+                            ) : (
+                              <div className="bg-stone-950 p-12 h-full min-h-[1000px] overflow-auto">
+                                <pre className="text-emerald-500 text-base font-mono leading-relaxed">
+                                  <code>{res.htmlContent}</code>
+                                </pre>
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                ))
-              )}
-            </div>
+                  ))
+                )}
+              </div>
 
-              <RequestChangesSection 
-                isProcessing={isProcessing} 
+              <RequestChangesSection
+                isProcessing={isProcessing}
                 totalPages={results.length}
-                onApplyChanges={(request, pageNumber) => handleApplyChanges(request, pageNumber)} 
+                onApplyChanges={(request, pageNumber) => handleApplyChanges(request, pageNumber)}
               />
             </div>
           ) : (
@@ -4653,12 +4942,12 @@ export default function App() {
       </main>
 
       {showFullPreview && (
-        <FullDocumentPreview 
-          results={results} 
-          stylingOptions={stylingOptions} 
+        <FullDocumentPreview
+          results={results.filter(r => r.status === 'ok')}
+          stylingOptions={stylingOptions}
           conversionMode={conversionMode}
           noteLayoutFormat={noteLayoutFormat}
-          onClose={() => setShowFullPreview(false)} 
+          onClose={() => setShowFullPreview(false)}
         />
       )}
 
@@ -4680,14 +4969,14 @@ export default function App() {
                   <p className="text-xs font-black uppercase tracking-widest text-stone-500 mt-1">Manual HTML Editor</p>
                 </div>
               </div>
-              <button 
+              <button
                 onClick={() => setIsEditingModalOpen(false)}
                 className="p-3 hover:bg-white/10 rounded-full transition-all text-stone-400 hover:text-white"
               >
                 <X className="w-6 h-6" />
               </button>
             </div>
-            
+
             <div className="flex-1 p-8 overflow-hidden flex flex-col gap-6">
               <div className="flex items-center gap-2 bg-white/5 p-1 rounded-2xl self-start">
                 <button
@@ -4733,7 +5022,7 @@ export default function App() {
                     />
                   </div>
                 )}
-                
+
                 {(modalViewMode === 'preview' || modalViewMode === 'split') && (
                   <div className={cn(
                     "bg-white rounded-3xl overflow-hidden flex flex-col",
@@ -4752,22 +5041,22 @@ export default function App() {
                     </div>
                     <div className="flex-1 overflow-auto p-8 text-black" ref={modalPreviewRef}>
                       <style>{getTemplateCss(stylingOptions)}</style>
-                      <div 
+                      <div
                         className="prose prose-stone max-w-none"
-                        dangerouslySetInnerHTML={{ __html: editingHtml }} 
+                        dangerouslySetInnerHTML={{ __html: sanitizeHtml(editingHtml) }}
                       />
                     </div>
                   </div>
                 )}
               </div>
-              
+
               <div className="flex items-center justify-between gap-4">
                 <div className="flex items-center gap-4">
-                    <button
-                      onClick={async () => {
-                        setIsProcessing(true);
-                        try {
-                          const prompt = `
+                  <button
+                    onClick={async () => {
+                      setIsProcessing(true);
+                      try {
+                        const prompt = `
                             You are an expert academic editor specializing in clean semantic HTML and WCAG 2.2 AA accessibility for handwritten lecture notes.
                             
                             TASK: Clean up and refine the HTML structure while maintaining all content, formulas, numberings, and notes structure.
@@ -4782,26 +5071,26 @@ export default function App() {
                             4. Preserve all MathJax formatting (\\( inline \\) and \\[ display \\]) and diagram placeholders (<diagram-placeholder>).
                             5. Return ONLY the cleaned HTML without markdown code fences.
                           `;
-                          const response = await generateContentWithRetry({
-                            contents: [{ parts: [{ text: prompt }] }]
-                          });
-                          if (response.text) {
-                            setEditingHtml(normalizeHtmlStructure(response.text.replace(/```html|```/g, '').trim()));
-                          }
-                        } catch (err) {
-                          console.error(err);
-                        } finally {
-                          setIsProcessing(false);
+                        const response = await generateContentWithRetry({
+                          contents: [{ parts: [{ text: prompt }] }]
+                        });
+                        if (response.text) {
+                          setEditingHtml(normalizeHtmlStructure(response.text.replace(/```html|```/g, '').trim()));
                         }
-                      }}
-                      disabled={isProcessing}
-                      className="flex items-center gap-2 px-6 py-3 bg-white/5 hover:bg-white/10 text-white text-sm font-bold uppercase tracking-widest rounded-2xl border border-white/10 transition-all disabled:opacity-50"
-                    >
-                      {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
-                      {isProcessing ? 'Refining...' : 'Refine with AI'}
-                    </button>
+                      } catch (err) {
+                        console.error(err);
+                      } finally {
+                        setIsProcessing(false);
+                      }
+                    }}
+                    disabled={isProcessing}
+                    className="flex items-center gap-2 px-6 py-3 bg-white/5 hover:bg-white/10 text-white text-sm font-bold uppercase tracking-widest rounded-2xl border border-white/10 transition-all disabled:opacity-50"
+                  >
+                    {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                    {isProcessing ? 'Refining...' : 'Refine with AI'}
+                  </button>
                 </div>
-                
+
                 <div className="flex items-center gap-4">
                   <button
                     onClick={() => setIsEditingModalOpen(false)}
@@ -4812,7 +5101,7 @@ export default function App() {
                   <button
                     onClick={() => {
                       if (editingPage !== null) {
-                        setResults(prev => prev.map(p => 
+                        setResults(prev => prev.map(p =>
                           p.pageNumber === editingPage ? { ...p, htmlContent: editingHtml } : p
                         ));
                       }

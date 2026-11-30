@@ -13,6 +13,7 @@ import { fileURLToPath } from "url";
 import Database from "better-sqlite3";
 import { GoogleGenAI, Modality } from "@google/genai";
 import { WebSocketServer, WebSocket } from "ws";
+import { classifyError, extractRetryDelaySeconds, isDailyQuotaText } from "./src/lib/gemini.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,6 +41,42 @@ function toSafeHttpStatus(statusCode?: number): number {
     return statusCode;
   }
   return 500;
+}
+
+interface GeminiErrorInfo {
+  message: string;
+  status: number;
+  retryDelaySeconds?: number;
+  dailyQuota: boolean;
+}
+
+// Normalize an upstream (@google/genai) error into the fields the client uses for retry decisions.
+function describeGeminiError(err: any, fallbackMessage: string): GeminiErrorInfo {
+  const message = String(err?.message || fallbackMessage);
+  const numericStatus = typeof err?.status === "number" ? err.status : Number(err?.status);
+  const status = Number.isFinite(numericStatus) && numericStatus >= 400 && numericStatus < 600
+    ? numericStatus
+    : /\b429\b|RESOURCE_EXHAUSTED/.test(message) ? 429 : 500;
+  return {
+    message,
+    status,
+    retryDelaySeconds: extractRetryDelaySeconds({ message, body: err?.error }),
+    dailyQuota: isDailyQuotaText(message),
+  };
+}
+
+// Send a JSON error that forwards the upstream status (in the body; 502-504 are masked on the wire,
+// see toSafeHttpStatus) plus any advertised retry delay as a Retry-After header and JSON field.
+function sendGeminiError(res: express.Response, info: GeminiErrorInfo) {
+  if (info.retryDelaySeconds !== undefined) {
+    res.setHeader("Retry-After", String(Math.ceil(info.retryDelaySeconds)));
+  }
+  return res.status(toSafeHttpStatus(info.status)).json({
+    error: info.message,
+    status: info.status,
+    retryDelaySeconds: info.retryDelaySeconds,
+    dailyQuota: info.dailyQuota,
+  });
 }
 
 async function startServer() {
@@ -94,14 +131,15 @@ async function startServer() {
       const fallbackModel = requestedModel === DEFAULT_MODEL ? SECONDARY_MODEL : DEFAULT_MODEL;
 
       let attempt = 0;
-      const maxRetries = 3;
+      // Keep server-side retries short: the client retries with visible "Waiting N s" feedback
+      // and honors the forwarded Retry-After delay.
+      const maxRetries = 2;
       let lastError: any = null;
 
       while (attempt < maxRetries) {
         try {
-          // If a model is known to be quota exhausted, prefer the other model
-          const isPrimaryQuotaExhausted = String(lastError?.message || "").includes("Quota exceeded");
-          const currentModel = (attempt === 0 && !isPrimaryQuotaExhausted) ? requestedModel : (isPrimaryQuotaExhausted ? requestedModel : fallbackModel);
+          // First attempt uses the requested model; a transient retry tries the fallback model
+          const currentModel = attempt === 0 ? requestedModel : fallbackModel;
           const response = await ai.models.generateContent({
             model: currentModel,
             contents,
@@ -114,28 +152,15 @@ async function startServer() {
         } catch (err: any) {
           lastError = err;
           attempt++;
-          const errStr = String(err?.message || err?.status || err || "");
-          const isTransient =
-            errStr.includes("429") ||
-            errStr.includes("RESOURCE_EXHAUSTED") ||
-            errStr.includes("quota") ||
-            err?.status === 429 ||
-            errStr.includes("503") ||
-            errStr.includes("500") ||
-            errStr.includes("Overloaded") ||
-            errStr.includes("high demand") ||
-            errStr.includes("UNAVAILABLE");
+          const info = describeGeminiError(err, "Failed to generate content from Gemini API.");
+          const kind = classifyError(info);
 
-          const isDailyQuotaExhausted = errStr.includes("Quota exceeded") || errStr.includes("limit exceeded on Free Tier");
-          if (isDailyQuotaExhausted) {
+          // Daily quota and non-transient errors cannot be fixed by retrying here
+          if (kind !== "transient" || attempt >= maxRetries) {
             break;
           }
-
-          if (!isTransient) {
-            break;
-          }
-
-          if (attempt >= maxRetries) {
+          // A long advertised delay is better handled (and shown) by the client
+          if (info.retryDelaySeconds !== undefined && info.retryDelaySeconds > 5) {
             break;
           }
 
@@ -144,12 +169,7 @@ async function startServer() {
         }
       }
 
-      const rawStatus = lastError?.status || (String(lastError?.message || "").includes("429") ? 429 : 500);
-      const httpStatus = toSafeHttpStatus(rawStatus);
-      return res.status(httpStatus).json({
-        error: lastError?.message || "Failed to generate content from Gemini API.",
-        status: rawStatus,
-      });
+      return sendGeminiError(res, describeGeminiError(lastError, "Failed to generate content from Gemini API."));
     } catch (outerErr: any) {
       console.error("[Server Gemini API] Unhandled error:", outerErr);
       return res.status(500).json({
@@ -195,11 +215,15 @@ async function startServer() {
     } catch (streamErr: any) {
       console.error("[Server Gemini Stream] Error:", streamErr);
       if (!res.headersSent) {
-        const rawStatus = streamErr?.status || (String(streamErr?.message || "").includes("429") ? 429 : 500);
-        res.setHeader("Content-Type", "application/json");
-        res.status(toSafeHttpStatus(rawStatus)).json({ error: streamErr?.message || "Stream error", status: rawStatus });
+        sendGeminiError(res, describeGeminiError(streamErr, "Stream error"));
       } else {
-        res.write(`data: ${JSON.stringify({ error: streamErr?.message || "Stream error" })}\n\n`);
+        const info = describeGeminiError(streamErr, "Stream error");
+        res.write(`data: ${JSON.stringify({
+          error: info.message,
+          status: info.status,
+          retryDelaySeconds: info.retryDelaySeconds,
+          dailyQuota: info.dailyQuota,
+        })}\n\n`);
         res.end();
       }
     }
