@@ -25,6 +25,7 @@ import { buildTranscriptionPrompt, buildInlineDiagramsPrompt } from './prompts.t
 import { buildInkMap, snapBox, type InkMap, type NormBox } from './ink.ts';
 import { assignRows, defaultLayout, textLineBoxes } from './layout.ts';
 import { describeFigure, mapWithConcurrency } from './describe.ts';
+import { applyRedraw, redrawFigure } from './redraw.ts';
 import { firstSentence, plainTitle, polishAlt } from './altText.ts';
 import type { DiagramData, ManualSelection, PagePreview, PageResult, ConversionMode, SpeedPreset, ProcessingPhase } from './types.ts';
 
@@ -33,6 +34,8 @@ const resultCache = new Map<string, PageResult>();
 
 /** How many figure descriptions run at once. */
 const DESCRIBE_CONCURRENCY = 2;
+/** How many figure redraws run at once. */
+const REDRAW_CONCURRENCY = 2;
 
 export interface ConvertPageOptions {
   conversionMode: ConversionMode;
@@ -41,6 +44,8 @@ export interface ConvertPageOptions {
   selections: ManualSelection[];
   /** Fit each diagram box to the ink it covers before cropping (default true). */
   snapToInk?: boolean;
+  /** Also redraw each figure as a sanitized SVG (opt-in; default false). */
+  redrawFigures?: boolean;
   /** Warnings known before conversion (e.g. failed diagram detection). */
   initialWarnings?: string[];
   /** Abort signal and backoff notifications for the model calls. */
@@ -68,11 +73,12 @@ const fallbackFromMarker = (markerDescription: string, userAlt?: string): { alt:
 export const convertPage = async (preview: PagePreview, options: ConvertPageOptions): Promise<PageResult> => {
   const { conversionMode, speedPreset, selections, requestOptions, onStream } = options;
   const snapToInk = options.snapToInk !== false;
+  const redrawFigures = options.redrawFigures === true;
         const i = preview.pageNumber;
         const pageWarnings: string[] = [...(options.initialWarnings || [])];
 
         // 4. Intelligent Caching check
-        const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selectionsKey(selections)}_${snapToInk ? 'snap' : 'raw'}_${speedPreset}`;
+        const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selectionsKey(selections)}_${snapToInk ? 'snap' : 'raw'}_${speedPreset}${redrawFigures ? '_redraw' : ''}`;
         if (resultCache.has(cacheKey)) {
           const cached = resultCache.get(cacheKey)!;
           onStream(cached.markdown ?? '');
@@ -200,6 +206,34 @@ export const convertPage = async (preview: PagePreview, options: ConvertPageOpti
           if (failedDescriptions > 0) {
             const n = failedDescriptions;
             pageWarnings.push(`${n} figure description${n === 1 ? '' : 's'} could not be generated; the transcription's short description was used instead. Please review the alt text.`);
+          }
+
+          // Optional SVG redraw (confidence-gated; the cropped sketch is always kept)
+          if (redrawFigures && placed.length > 0) {
+            let failedRedraws = 0;
+            await mapWithConcurrency(placed, REDRAW_CONCURRENCY, async (p) => {
+              try {
+                const result = await redrawFigure({
+                  cropBase64: p.diagram.originalBase64,
+                  width: Math.max(1, (p.box.xmax - p.box.xmin) * preview.width),
+                  height: Math.max(1, (p.box.ymax - p.box.ymin) * preview.height),
+                  title: p.diagram.title,
+                  alt: p.diagram.alt,
+                  description: p.diagram.description,
+                  signal: requestOptions.signal,
+                  onWait: requestOptions.onWait
+                });
+                Object.assign(p.diagram, applyRedraw(result));
+              } catch (err) {
+                if (isAbortError(err) || requestOptions.signal?.aborted) throw err;
+                failedRedraws += 1;
+                Object.assign(p.diagram, applyRedraw(null));
+              }
+            });
+            if (failedRedraws > 0) {
+              const n = failedRedraws;
+              pageWarnings.push(`${n} figure${n === 1 ? '' : 's'} could not be redrawn as SVG; the original image${n === 1 ? ' is' : 's are'} shown.`);
+            }
           }
 
           diagrams.push(...placed.map(p => p.diagram));

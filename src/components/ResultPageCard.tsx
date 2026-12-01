@@ -4,7 +4,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Loader2,
   AlertCircle,
@@ -23,9 +23,13 @@ import { splitByPlaceholders } from '../lib/diagrams.ts';
 import { getTemplateCss } from '../lib/templateCss.ts';
 import { renderPageHtml } from '../lib/export.ts';
 import { historyKeyAction } from '../lib/history.ts';
-import type { StylingOptions, PageResult, ConversionMode, ResultViewMode, StartConversionFn, ApplyChangesFn } from '../lib/types.ts';
+import { markdownBlocks, type MarkdownBlock } from '../lib/markdown.ts';
+import { replaceBlock, splitBlockAt, mergeWithNext, splitBlocks, blockKind, BLOCK_KIND_LABELS } from '../lib/blocks.ts';
+import { typesetMath } from '../lib/mathjaxBrowser.ts';
+import type { StylingOptions, PageResult, ConversionMode, ResultViewMode, StartConversionFn, ApplyChangesFn, DiagramData } from '../lib/types.ts';
 import { DiagramEditor } from './DiagramEditor';
 import { RequestChangesSection } from './RequestChangesSection';
+import { BlockEditor } from './BlockEditor';
 
 type SetState<T> = React.Dispatch<React.SetStateAction<T>>;
 
@@ -52,6 +56,8 @@ export interface ResultPageCardProps {
   canRedo?: boolean;
   onUndo?: () => void;
   onRedo?: () => void;
+  /** Click-to-edit: commit a new page Markdown (goes through the undoable history). */
+  onMarkdownChange?: (pageNumber: number, markdown: string) => void;
 }
 
 /** Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) on a focused card, except while typing in a field. */
@@ -61,6 +67,16 @@ const isTypingTarget = (target: EventTarget | null): boolean => {
   const tag = el.tagName.toLowerCase();
   return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
 };
+
+/** Clicks on these (inside a block) keep their own behaviour instead of opening the editor. */
+const INTERACTIVE_SELECTOR = 'a, button, summary, input, textarea, select, label';
+
+/** The block being edited: its index, the source it was opened with, and a key for remounts. */
+interface EditingBlock {
+  index: number;
+  source: string;
+  nonce: number;
+}
 
 /** One page in the results view: the converted page, or an error card with a per-page retry. */
 export const ResultPageCard = ({
@@ -83,8 +99,38 @@ export const ResultPageCard = ({
   canUndo = false,
   canRedo = false,
   onUndo,
-  onRedo
+  onRedo,
+  onMarkdownChange
 }: ResultPageCardProps) => {
+  // Click-to-edit state (hooks stay above the early return for non-ok pages)
+  const [editing, setEditing] = useState<EditingBlock | null>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
+  const wasEditingRef = useRef(false);
+
+  // Source map of the page: one entry per top-level Markdown block (legacy HTML pages have none)
+  const blockEditingEnabled = !!onMarkdownChange;
+  const blocks = useMemo<MarkdownBlock[] | null>(() => {
+    if (res.status !== 'ok' || res.markdown === undefined || !blockEditingEnabled) return null;
+    return markdownBlocks(res.markdown, { figures: conversionMode === 'inline-diagrams' ? 'placeholder' : 'describe' });
+  }, [res.status, res.markdown, conversionMode, blockEditingEnabled]);
+
+  // A block that was swapped for the editor comes back as raw HTML: typeset its math again
+  useEffect(() => {
+    if (editing) {
+      wasEditingRef.current = true;
+      return;
+    }
+    if (!wasEditingRef.current) return;
+    wasEditingRef.current = false;
+    if (viewMode !== 'preview' || !previewRef.current) return;
+    typesetMath([previewRef.current]).catch((err) => console.warn('MathJax typesetting failed:', err));
+  }, [editing, viewMode]);
+
+  // Leave edit mode when the page is re-processed or the preview is hidden
+  useEffect(() => {
+    if (isProcessing || viewMode !== 'preview') setEditing(null);
+  }, [isProcessing, viewMode]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (isProcessing || isTypingTarget(e.target)) return;
     const action = historyKeyAction(e);
@@ -160,6 +206,165 @@ export const ResultPageCard = ({
                       </div>
                     </div>
   );
+
+  // Diagram edits (crop, alt, layout, redraw view) update the page in place
+  const updateDiagram = (diagId: string, updates: Partial<DiagramData>) => {
+    setResults(prev => prev.map(p =>
+      p.pageNumber === res.pageNumber
+        ? {
+          ...p,
+          diagrams: p.diagrams.map(d => d.id === diagId ? { ...d, ...updates } : d)
+        }
+        : p
+    ));
+  };
+
+  const renderDiagram = (diagId: string) => {
+    const diagram = res.diagrams.find(d => d.id === diagId);
+    if (!diagram) return null;
+    return (
+      <DiagramEditor
+        key={diagId}
+        diagram={diagram}
+        pageNumber={res.pageNumber}
+        pageMarkdown={res.markdown}
+        onUpdate={(updates) => updateDiagram(diagId, updates)}
+      />
+    );
+  };
+
+  // --- Click-to-edit -------------------------------------------------------
+
+  const openBlock = (block: MarkdownBlock) => {
+    if (isProcessing || !onMarkdownChange) return;
+    setEditing(prev => ({ index: block.index, source: block.source, nonce: (prev?.nonce ?? 0) + 1 }));
+  };
+
+  /** The block index to edit now: the opened index, or where its source moved to (e.g. after an undo elsewhere). */
+  const resolveIndex = (state: EditingBlock): number => {
+    const current = blocks || [];
+    if (current[state.index]?.source === state.source) return state.index;
+    const found = current.findIndex(b => b.source === state.source);
+    return found >= 0 ? found : state.index;
+  };
+
+  /** Commit a block edit and optionally keep editing the block at `result.index`. */
+  const commitBlockEdit = (markdown: string, nextIndex: number | null) => {
+    if (!onMarkdownChange) return;
+    if (markdown !== res.markdown) onMarkdownChange(res.pageNumber, markdown);
+    if (nextIndex === null) {
+      setEditing(null);
+      return;
+    }
+    const source = splitBlocks(markdown)[nextIndex];
+    setEditing(prev => (source === undefined ? null : { index: nextIndex, source, nonce: (prev?.nonce ?? 0) + 1 }));
+  };
+
+  const saveBlock = (text: string) => {
+    if (!editing || res.markdown === undefined) return;
+    if (text === editing.source) {
+      setEditing(null);
+      return;
+    }
+    const result = replaceBlock(res.markdown, resolveIndex(editing), text);
+    commitBlockEdit(result.markdown, null);
+  };
+
+  const splitBlock = (text: string, cursor: number): boolean => {
+    if (!editing || res.markdown === undefined) return false;
+    const result = splitBlockAt(res.markdown, resolveIndex(editing), text, cursor);
+    if (!result) return false;
+    commitBlockEdit(result.markdown, result.index);
+    return true;
+  };
+
+  const mergeBlock = (text: string): boolean => {
+    if (!editing || res.markdown === undefined) return false;
+    const result = mergeWithNext(res.markdown, resolveIndex(editing), text);
+    if (!result) return false;
+    commitBlockEdit(result.markdown, result.index);
+    return true;
+  };
+
+  const blockClass = "relative -mx-3 px-3 rounded-lg cursor-text transition-colors hover:bg-amber-50 hover:ring-1 hover:ring-amber-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400";
+
+  const renderBlock = (block: MarkdownBlock, total: number) => {
+    const kind = blockKind(block.source);
+    const label = BLOCK_KIND_LABELS[kind];
+
+    if (editing && resolveIndex(editing) === block.index) {
+      return (
+        <BlockEditor
+          key={`edit-${editing.nonce}`}
+          initialSource={editing.source}
+          kind={kind}
+          index={block.index}
+          pageNumber={res.pageNumber}
+          canMerge={block.index < total - 1}
+          onSave={saveBlock}
+          onCancel={() => setEditing(null)}
+          onSplit={splitBlock}
+          onMerge={mergeBlock}
+        />
+      );
+    }
+
+    if (!block.html.trim()) return null;
+    const safe = sanitizeHtml(block.html);
+    const parts = conversionMode === 'inline-diagrams' ? splitByPlaceholders(safe) : null;
+
+    // A block holding an interactive diagram editor: no whole-block click, a small edit button instead
+    if (parts && parts.some(p => p.type === 'diagram')) {
+      return (
+        <div key={`b-${block.index}`} data-block={block.index} className="not-prose relative">
+          {parts.map((part, idx) =>
+            part.type === 'diagram'
+              ? renderDiagram(part.id)
+              : <div key={idx} className="prose prose-stone max-w-none" dangerouslySetInnerHTML={{ __html: part.html }} />
+          )}
+          <div className="flex justify-end -mt-6 mb-6">
+            <button
+              type="button"
+              onClick={() => openBlock(block)}
+              disabled={isProcessing}
+              className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-stone-100 hover:bg-stone-200 border border-stone-200 text-stone-500 hover:text-stone-800 text-[10px] font-bold uppercase tracking-widest transition-colors disabled:opacity-40"
+            >
+              <Edit3 className="w-3 h-3" aria-hidden="true" />
+              Edit figure marker
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={`b-${block.index}`}
+        data-block={block.index}
+        tabIndex={0}
+        role="group"
+        aria-label={`${label.charAt(0).toUpperCase()}${label.slice(1)} block. Press Enter to edit.`}
+        title="Click to edit this block"
+        className={blockClass}
+        onClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target && typeof target.closest === 'function' && target.closest(INTERACTIVE_SELECTOR)) return;
+          // Selecting text to copy should not open the editor
+          const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+          if (selection && selection.toString().trim()) return;
+          openBlock(block);
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openBlock(block);
+          }
+        }}
+        dangerouslySetInnerHTML={{ __html: safe }}
+      />
+    );
+  };
 
   return (
                     <div
@@ -326,7 +531,7 @@ export const ResultPageCard = ({
 
                           <div className="bg-white rounded-[40px] overflow-hidden text-black min-h-[1000px] shadow-[0_0_100px_rgba(0,0,0,0.5)]">
                             {viewMode === 'preview' ? (
-                              <div className="p-16">
+                              <div className="p-16" ref={previewRef}>
                                 <style>{getTemplateCss(stylingOptions)}</style>
                                 <style>{`
                                 .visual-desc {
@@ -338,33 +543,16 @@ export const ResultPageCard = ({
                                   color: #4a5568 !important;
                                 }
                               `}</style>
-                                {conversionMode === 'inline-diagrams' ? (
+                                {blocks ? (
+                                  // Markdown pages: one clickable, editable element per top-level block (data-block = index)
+                                  <div className="prose prose-stone max-w-none">
+                                    {blocks.map(block => renderBlock(block, blocks.length))}
+                                  </div>
+                                ) : conversionMode === 'inline-diagrams' ? (
                                   // Render content with interactive diagram editors (model HTML sanitized first)
                                   splitByPlaceholders(sanitizeHtml(res.htmlContent)).map((part, idx) => {
                                     if (part.type === 'diagram') {
-                                      const diagId = part.id;
-                                      const diagram = res.diagrams.find(d => d.id === diagId);
-                                      if (diagram) {
-                                        return (
-                                          <DiagramEditor
-                                            key={diagId}
-                                            diagram={diagram}
-                                            pageNumber={res.pageNumber}
-                                            pageMarkdown={res.markdown}
-                                            onUpdate={(updates) => {
-                                              setResults(prev => prev.map(p =>
-                                                p.pageNumber === res.pageNumber
-                                                  ? {
-                                                    ...p,
-                                                    diagrams: p.diagrams.map(d => d.id === diagId ? { ...d, ...updates } : d)
-                                                  }
-                                                  : p
-                                              ));
-                                            }}
-                                          />
-                                        );
-                                      }
-                                      return null;
+                                      return renderDiagram(part.id);
                                     }
                                     return <div key={idx} className="prose prose-stone max-w-none" dangerouslySetInnerHTML={{ __html: sanitizeHtml(part.html) }} />;
                                   })

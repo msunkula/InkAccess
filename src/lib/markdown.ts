@@ -391,81 +391,92 @@ function parseTable(lines: string[], start: number, ctx: RenderContext): { html:
   return { html: `<table>${thead}${tbody}</table>`, next: i };
 }
 
-function parseBlocks(lines: string[], ctx: RenderContext): Block[] {
+/**
+ * Called once per top-level block with the line range it was parsed from
+ * ([start, end) in the tokenized lines) and the blocks it produced (0 or 1).
+ */
+type BlockCallback = (start: number, end: number, produced: Block[]) => void;
+
+function parseBlocks(lines: string[], ctx: RenderContext, onBlock?: BlockCallback): Block[] {
   const out: Block[] = [];
   let i = 0;
   while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) {
+    if (!lines[i].trim()) {
       i += 1;
       continue;
     }
-
-    // Block tokens (figures, descriptions, fenced code) on their own line
-    const tokenOnly = TOKEN_ONLY_RE.exec(line);
-    if (tokenOnly && isBlockToken(ctx.tokens[Number(tokenOnly[1])])) {
-      const html = renderToken(ctx.tokens[Number(tokenOnly[1])], ctx);
-      if (html) out.push({ type: 'other', html });
-      i += 1;
-      continue;
-    }
-
-    const heading = HEADING_RE.exec(line);
-    if (heading) {
-      const hashes = heading[1].length;
-      const level = hashes <= 2 ? 4 : hashes === 3 ? 5 : 6;
-      const text = (heading[2] || '').trim();
-      if (text) out.push({ type: 'other', html: `<h${level}>${renderInline(text, ctx)}</h${level}>` });
-      i += 1;
-      continue;
-    }
-
-    if (HR_RE.test(line)) {
-      out.push({ type: 'other', html: '<hr>' });
-      i += 1;
-      continue;
-    }
-
-    if (QUOTE_RE.test(line)) {
-      const inner: string[] = [];
-      while (i < lines.length && QUOTE_RE.test(lines[i])) {
-        inner.push(lines[i].replace(/^[ \t]{0,3}> ?/, ''));
-        i += 1;
-      }
-      out.push({ type: 'other', html: `<blockquote>${parseBlocks(inner, ctx).map((b) => b.html).join('')}</blockquote>` });
-      continue;
-    }
-
-    if (isTableStart(lines, i)) {
-      const { html, next } = parseTable(lines, i, ctx);
-      out.push({ type: 'other', html });
-      i = next;
-      continue;
-    }
-
-    if (matchListItem(line)) {
-      const { html, next } = parseList(lines, i, ctx);
-      out.push({ type: 'other', html });
-      i = next;
-      continue;
-    }
-
-    // Paragraph: consecutive non-blank lines until another block starts
-    const para: string[] = [line.replace(/^[ \t]+/, '')];
-    i += 1;
-    while (i < lines.length && lines[i].trim() && !startsBlock(lines, i, ctx)) {
-      // Keep trailing spaces (hard breaks); drop leading indentation
-      para.push(lines[i].replace(/^[ \t]+/, ''));
-      i += 1;
-    }
-    // Trailing spaces only matter between lines
-    para[para.length - 1] = para[para.length - 1].trimEnd();
-    for (let k = 0; k < para.length - 1; k += 1) {
-      if (!/[ \t]{2,}$/.test(para[k])) para[k] = para[k].trimEnd();
-    }
-    out.push({ type: 'p', html: `<p>${renderInline(para.join('\n'), ctx)}</p>` });
+    const start = i;
+    const before = out.length;
+    i = parseOneBlock(lines, i, ctx, out);
+    if (onBlock) onBlock(start, i, out.slice(before));
   }
   return out;
+}
+
+/** Parse the block starting at the non-blank line `i` into `out`; returns the next line index. */
+function parseOneBlock(lines: string[], start: number, ctx: RenderContext, out: Block[]): number {
+  let i = start;
+  const line = lines[i];
+
+  // Block tokens (figures, descriptions, fenced code) on their own line
+  const tokenOnly = TOKEN_ONLY_RE.exec(line);
+  if (tokenOnly && isBlockToken(ctx.tokens[Number(tokenOnly[1])])) {
+    const html = renderToken(ctx.tokens[Number(tokenOnly[1])], ctx);
+    if (html) out.push({ type: 'other', html });
+    return i + 1;
+  }
+
+  const heading = HEADING_RE.exec(line);
+  if (heading) {
+    const hashes = heading[1].length;
+    const level = hashes <= 2 ? 4 : hashes === 3 ? 5 : 6;
+    const text = (heading[2] || '').trim();
+    if (text) out.push({ type: 'other', html: `<h${level}>${renderInline(text, ctx)}</h${level}>` });
+    return i + 1;
+  }
+
+  if (HR_RE.test(line)) {
+    out.push({ type: 'other', html: '<hr>' });
+    return i + 1;
+  }
+
+  if (QUOTE_RE.test(line)) {
+    const inner: string[] = [];
+    while (i < lines.length && QUOTE_RE.test(lines[i])) {
+      inner.push(lines[i].replace(/^[ \t]{0,3}> ?/, ''));
+      i += 1;
+    }
+    out.push({ type: 'other', html: `<blockquote>${parseBlocks(inner, ctx).map((b) => b.html).join('')}</blockquote>` });
+    return i;
+  }
+
+  if (isTableStart(lines, i)) {
+    const { html, next } = parseTable(lines, i, ctx);
+    out.push({ type: 'other', html });
+    return next;
+  }
+
+  if (matchListItem(line)) {
+    const { html, next } = parseList(lines, i, ctx);
+    out.push({ type: 'other', html });
+    return next;
+  }
+
+  // Paragraph: consecutive non-blank lines until another block starts
+  const para: string[] = [line.replace(/^[ \t]+/, '')];
+  i += 1;
+  while (i < lines.length && lines[i].trim() && !startsBlock(lines, i, ctx)) {
+    // Keep trailing spaces (hard breaks); drop leading indentation
+    para.push(lines[i].replace(/^[ \t]+/, ''));
+    i += 1;
+  }
+  // Trailing spaces only matter between lines
+  para[para.length - 1] = para[para.length - 1].trimEnd();
+  for (let k = 0; k < para.length - 1; k += 1) {
+    if (!/[ \t]{2,}$/.test(para[k])) para[k] = para[k].trimEnd();
+  }
+  out.push({ type: 'p', html: `<p>${renderInline(para.join('\n'), ctx)}</p>` });
+  return i;
 }
 
 /** Convert page Markdown to HTML. All text is escaped; only this builder emits tags. */
@@ -474,6 +485,35 @@ export function markdownToHtml(md: string, options: MarkdownOptions = {}): strin
   const ctx: RenderContext = { tokens: [], figures: options.figures || 'placeholder' };
   const text = tokenize(md, ctx);
   return parseBlocks(text.split('\n'), ctx).map((b) => b.html).join('\n');
+}
+
+/** One top-level block of page Markdown: its source text and the HTML it renders to. */
+export interface MarkdownBlock {
+  /** 0-based position among the page's top-level blocks (the `data-block` index). */
+  index: number;
+  /** The block's Markdown source (CRLF normalized, trailing whitespace trimmed). */
+  source: string;
+  /** Rendered HTML; '' for blocks that render to nothing (e.g. an empty heading). */
+  html: string;
+}
+
+/**
+ * Source map of a page: every top-level block with its Markdown source and HTML.
+ * Joining the non-empty `html` values with '\n' gives exactly `markdownToHtml(md, options)`.
+ * Block tokens (figures, descriptions, fenced code) always form their own block, so a
+ * `[[FIGURE n]]` written mid-paragraph splits that paragraph into three blocks.
+ */
+export function markdownBlocks(md: string, options: MarkdownOptions = {}): MarkdownBlock[] {
+  if (!md) return [];
+  const ctx: RenderContext = { tokens: [], figures: options.figures || 'placeholder' };
+  const lines = tokenize(md, ctx).split('\n');
+  const blocks: MarkdownBlock[] = [];
+  parseBlocks(lines, ctx, (start, end, produced) => {
+    const source = rawOf(lines.slice(start, end).join('\n'), ctx).replace(/\s+$/, '');
+    if (!source.trim()) return;
+    blocks.push({ index: blocks.length, source, html: produced.map((b) => b.html).join('\n') });
+  });
+  return blocks;
 }
 
 /**

@@ -21,6 +21,7 @@ export type ReviewKind =
   | 'alt-missing'
   | 'alt-quality'
   | 'figure-review'
+  | 'figure-redraw'
   | 'illegible'
   | 'heading-skip'
   | 'accessibility'
@@ -41,7 +42,7 @@ export interface ReviewablePage {
   status: PageStatus;
   error?: string;
   markdown?: string;
-  diagrams?: Pick<DiagramData, 'id' | 'alt' | 'title' | 'needsReview' | 'autoDetected'>[];
+  diagrams?: Pick<DiagramData, 'id' | 'alt' | 'title' | 'needsReview' | 'autoDetected' | 'redrawStatus' | 'redrawConfidence'>[];
   accessibilityIssues?: AccessibilityIssue[];
 }
 
@@ -51,6 +52,7 @@ export const REVIEW_KIND_LABELS: Record<ReviewKind, string> = {
   'alt-missing': 'Missing alt text',
   'alt-quality': 'Alt text',
   'figure-review': 'Check figure',
+  'figure-redraw': 'Redrawn figure',
   illegible: 'Illegible',
   'heading-skip': 'Heading order',
   accessibility: 'Accessibility',
@@ -104,6 +106,10 @@ export function collectReviewItems(pages: ReviewablePage[], mathErrors?: Record<
         items.push({ page, kind: 'figure-review', message: `${label} was found automatically; check that it is a real figure and that the crop is right.`, target: d.id });
       } else if (d.needsReview) {
         items.push({ page, kind: 'figure-review', message: `${label} was placed or described automatically; check its position and description.`, target: d.id });
+      }
+      if (d.redrawStatus === 'low-confidence') {
+        const pct = typeof d.redrawConfidence === 'number' ? ` (${Math.round(d.redrawConfidence * 100)}% confidence)` : '';
+        items.push({ page, kind: 'figure-redraw', message: `${label}: the redrawn version may not match the sketch${pct}, so the original image is shown. Compare them and pick a view.`, target: d.id });
       }
     }
 

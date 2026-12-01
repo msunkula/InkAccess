@@ -20,6 +20,7 @@ import {
   AlignLeft,
   AlignCenter,
   AlignRight,
+  PenTool,
 } from 'lucide-react';
 import { cn } from '../lib/cn.ts';
 import { isAbortError } from '../lib/gemini.ts';
@@ -27,12 +28,21 @@ import { formatErrorMessage } from '../lib/htmlCleanup.ts';
 import { describeFigure } from '../lib/describe.ts';
 import { parseDiagramIndex, MIN_DIAGRAM_WIDTH, MAX_DIAGRAM_WIDTH } from '../lib/diagrams.ts';
 import { altTextIssue, ALT_TARGET_LENGTH } from '../lib/altText.ts';
-import type { DiagramData, FigureAlign } from '../lib/types.ts';
+import { redrawFigure, applyRedraw, effectiveView, REDRAW_CONFIDENCE_THRESHOLD } from '../lib/redraw.ts';
+import { accessibleSvg } from '../lib/svg.ts';
+import { sanitizeHtml } from '../lib/sanitize.ts';
+import type { DiagramData, FigureAlign, RedrawView } from '../lib/types.ts';
 
 const ALIGN_OPTIONS: Array<{ value: FigureAlign; label: string; Icon: typeof AlignLeft }> = [
   { value: 'left', label: 'Left', Icon: AlignLeft },
   { value: 'center', label: 'Center', Icon: AlignCenter },
   { value: 'right', label: 'Right', Icon: AlignRight },
+];
+
+const VIEW_OPTIONS: Array<{ value: RedrawView; label: string }> = [
+  { value: 'image', label: 'Image' },
+  { value: 'redrawn', label: 'Redrawn' },
+  { value: 'both', label: 'Both' },
 ];
 
 export const DiagramEditor = ({
@@ -57,6 +67,9 @@ export const DiagramEditor = ({
   const [isRefining, setIsRefining] = useState(false);
   const [refineError, setRefineError] = useState<string | null>(null);
   const refineControllerRef = useRef<AbortController | null>(null);
+  const [isRedrawing, setIsRedrawing] = useState(false);
+  const [redrawError, setRedrawError] = useState<string | null>(null);
+  const redrawControllerRef = useRef<AbortController | null>(null);
 
   // Image filters
   const [contrast, setContrast] = useState(100);
@@ -88,7 +101,10 @@ export const DiagramEditor = ({
   }, [historyIndex, history, contrast, brightness, isInverted]);
 
   // Cancel an in-flight AI description when the editor goes away
-  useEffect(() => () => refineControllerRef.current?.abort(), []);
+  useEffect(() => () => {
+    refineControllerRef.current?.abort();
+    redrawControllerRef.current?.abort();
+  }, []);
 
   const addToHistory = (newBase64: string) => {
     const newHistory = history.slice(0, historyIndex + 1);
@@ -131,6 +147,44 @@ export const DiagramEditor = ({
       if (refineControllerRef.current === controller) refineControllerRef.current = null;
       setIsRefining(false);
     }
+  };
+
+  // Optional SVG reconstruction of the (edited) crop; the sketch is always kept
+  const redrawWithAI = async () => {
+    if (isRedrawing) return;
+    setIsRedrawing(true);
+    setRedrawError(null);
+    const controller = new AbortController();
+    redrawControllerRef.current = controller;
+
+    try {
+      const canvas = canvasRef.current;
+      const result = await redrawFigure({
+        cropBase64: diagram.editedBase64,
+        width: canvas && canvas.width > 0 ? canvas.width : 1,
+        height: canvas && canvas.height > 0 ? canvas.height : 1,
+        title: diagram.title,
+        alt: diagram.alt,
+        description: diagram.description,
+        signal: controller.signal
+      });
+      onUpdate(applyRedraw(result));
+    } catch (err) {
+      if (!isAbortError(err)) {
+        console.error('Redraw error:', err);
+        setRedrawError(formatErrorMessage(err, 'Could not redraw this figure.'));
+      }
+    } finally {
+      if (redrawControllerRef.current === controller) redrawControllerRef.current = null;
+      setIsRedrawing(false);
+    }
+  };
+
+  // Picking a view counts as reviewing a low-confidence redraw
+  const chooseView = (view: RedrawView) => {
+    const updates: Partial<DiagramData> = { redrawView: view };
+    if (diagram.redrawStatus === 'low-confidence') updates.redrawStatus = 'reviewed';
+    onUpdate(updates);
   };
 
   const undo = () => {
@@ -344,6 +398,20 @@ export const DiagramEditor = ({
             {isRefining ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
             {isRefining ? "Describing..." : "Refine with AI"}
           </button>
+
+          <button
+            type="button"
+            onClick={redrawWithAI}
+            disabled={isRedrawing}
+            title="Ask AI for a clean SVG drawing of this figure. The original sketch is kept."
+            className={cn(
+              "p-2 rounded-lg transition-all flex items-center gap-2 text-xs font-bold uppercase tracking-widest",
+              isRedrawing ? "bg-stone-200 text-stone-500" : "bg-stone-800 text-white hover:bg-stone-900"
+            )}
+          >
+            {isRedrawing ? <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" /> : <PenTool className="w-4 h-4" aria-hidden="true" />}
+            {isRedrawing ? "Redrawing..." : diagram.redrawSvg ? "Redraw again" : "Redraw as SVG"}
+          </button>
         </div>
 
         <div className="flex items-center gap-2">
@@ -398,6 +466,18 @@ export const DiagramEditor = ({
       {refineError && (
         <p role="alert" className="mb-4 text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {refineError}
+        </p>
+      )}
+
+      {redrawError && (
+        <p role="alert" className="mb-4 text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+          {redrawError}
+        </p>
+      )}
+
+      {diagram.redrawStatus === 'failed' && !diagram.redrawSvg && !redrawError && (
+        <p role="status" className="mb-4 text-xs text-stone-600 bg-stone-100 border border-stone-200 rounded-lg px-3 py-2">
+          The automatic redraw did not produce a usable drawing, so the original image is used.
         </p>
       )}
 
@@ -478,6 +558,57 @@ export const DiagramEditor = ({
           />
         )}
       </div>
+
+      {diagram.redrawSvg && (
+        <div className="mb-6 space-y-3 bg-stone-100 p-4 rounded-xl border border-stone-200">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <PenTool className="w-4 h-4 text-stone-500" aria-hidden="true" />
+              <span className="text-xs font-black uppercase tracking-widest text-stone-500">Redrawn version</span>
+              {typeof diagram.redrawConfidence === 'number' && (
+                <span
+                  className={cn(
+                    "px-2 py-0.5 rounded-full border text-[10px] font-black uppercase tracking-widest",
+                    diagram.redrawConfidence < REDRAW_CONFIDENCE_THRESHOLD
+                      ? "bg-amber-100 border-amber-300 text-amber-800"
+                      : "bg-emerald-100 border-emerald-300 text-emerald-800"
+                  )}
+                  title="How sure the model was that the drawing matches the sketch"
+                >
+                  {Math.round(diagram.redrawConfidence * 100)}% confidence
+                </span>
+              )}
+              {diagram.redrawStatus === 'low-confidence' && (
+                <span role="status" className="text-[10px] font-bold text-amber-700">Compare with the sketch and pick a view</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1" role="group" aria-label="Figure version shown in the page and exports">
+              {VIEW_OPTIONS.map(({ value, label }) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => chooseView(value)}
+                  aria-pressed={effectiveView(diagram) === value}
+                  className={cn(
+                    "px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest transition-colors",
+                    effectiveView(diagram) === value ? "bg-emerald-500 text-white" : "bg-stone-200 text-stone-600 hover:bg-stone-300"
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div
+            className="bg-white rounded-lg border border-stone-200 p-2"
+            style={{
+              width: `${Math.min(MAX_DIAGRAM_WIDTH, diagram.width)}%`,
+              margin: align === 'left' ? '0 auto 0 0' : align === 'right' ? '0 0 0 auto' : '0 auto'
+            }}
+            dangerouslySetInnerHTML={{ __html: sanitizeHtml(accessibleSvg(diagram.redrawSvg, { label: `Redrawn version: ${diagram.alt || 'figure'}` })) }}
+          />
+        </div>
+      )}
 
       <div className="mt-6 space-y-4">
         <div className="flex items-center gap-2 text-stone-500">

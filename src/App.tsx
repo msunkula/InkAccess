@@ -133,6 +133,8 @@ export default function App() {
   const [detectionEngine, setDetectionEngine] = useState<DetectionEngine>('gemini-ink');
   // Tighten diagram boxes to the ink they contain before cropping
   const [snapToInk, setSnapToInk] = useState(true);
+  // Optional "Redraw" pass: ask AI for a clean SVG of each figure (off by default, beta)
+  const [redrawFigures, setRedrawFigures] = useState(false);
   const [noteLayoutFormat, setNoteLayoutFormat] = useState<'continuous' | 'paginated'>('continuous');
   const [customizeSubMode, setCustomizeSubMode] = useState<'inline' | 'notes'>('inline');
   const [originalFileBase64, setOriginalFileBase64] = useState<string | null>(null);
@@ -288,7 +290,7 @@ export default function App() {
       const record = serializeSession({
         id: sessionId,
         createdAt: sessionCreatedAtRef.current ?? undefined,
-        settings: { conversionMode, diagramDetectionMode, detectionEngine, snapToInk, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
+        settings: { conversionMode, diagramDetectionMode, detectionEngine, snapToInk, redrawFigures, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
         originalFileName,
         originalFileBase64,
         thumbnail: sessionThumbnail,
@@ -320,7 +322,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [
     sessionId, previews, manualSelections, results, detectionWarnings,
-    conversionMode, diagramDetectionMode, detectionEngine, snapToInk, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName,
+    conversionMode, diagramDetectionMode, detectionEngine, snapToInk, redrawFigures, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName,
     originalFileName, originalFileBase64, sessionThumbnail, conversionInProgress
   ]);
 
@@ -361,6 +363,7 @@ export default function App() {
     setDiagramDetectionMode(s.diagramDetectionMode);
     setDetectionEngine(s.detectionEngine);
     setSnapToInk(s.snapToInk);
+    setRedrawFigures(s.redrawFigures);
     setNoteLayoutFormat(s.noteLayoutFormat);
     setStylingOptions(s.stylingOptions);
     setSpeedPreset(s.speedPreset);
@@ -437,7 +440,7 @@ export default function App() {
     const record = serializeSession({
       id,
       createdAt: sessionCreatedAtRef.current ?? undefined,
-      settings: { conversionMode, diagramDetectionMode, detectionEngine, snapToInk, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
+      settings: { conversionMode, diagramDetectionMode, detectionEngine, snapToInk, redrawFigures, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
       originalFileName,
       originalFileBase64,
       thumbnail: sessionThumbnail,
@@ -905,6 +908,7 @@ export default function App() {
           selections,
           initialWarnings: pageWarnings,
           snapToInk,
+          redrawFigures,
           requestOptions,
           onStream: (text) => setStreamingTexts(prev => ({ ...prev, [i]: text })),
           onPhase: setProcessingPhase
@@ -1113,6 +1117,15 @@ export default function App() {
       setIsProcessing(false);
       endRun(controller);
     }
+  };
+
+  // Click-to-edit: a block was saved, split or merged in the preview; rebuild the page HTML (undoable)
+  const handleBlockMarkdownChange = (pageNumber: number, markdown: string) => {
+    commitResults(prev => prev.map(res => {
+      if (res.pageNumber !== pageNumber || res.markdown === markdown) return res;
+      const htmlContent = buildPageHtml(markdown, conversionMode);
+      return { ...res, markdown, htmlContent, accessibilityIssues: checkAccessibility(htmlContent) };
+    }));
   };
 
   // Review queue fix: move a figure's overlong alt text into the page text after the figure, keep a short alt
@@ -1490,6 +1503,20 @@ export default function App() {
                   </p>
                 </div>
                 <div className="flex items-center gap-4">
+                  {conversionMode === 'inline-diagrams' && (
+                    <label
+                      className="flex items-center gap-2 px-4 py-2.5 bg-white/5 hover:bg-white/10 rounded-full border border-white/10 text-xs font-bold uppercase tracking-widest text-stone-300 cursor-pointer transition-all"
+                      title="After conversion, ask AI for a clean SVG drawing of each figure. Low-confidence drawings keep the original image and are listed in the review queue. The original sketch is always kept."
+                    >
+                      <input
+                        type="checkbox"
+                        checked={redrawFigures}
+                        onChange={(e) => setRedrawFigures(e.target.checked)}
+                        className="accent-emerald-500"
+                      />
+                      Redraw figures as SVG (beta)
+                    </label>
+                  )}
                   {conversionMode === 'inline-diagrams' && (
                     <button
                       onClick={() => setManualSelections({})}
@@ -2022,6 +2049,7 @@ export default function App() {
                       canRedo={canRedo(historyRef.current[res.pageNumber])}
                       onUndo={() => handleUndoPage(res.pageNumber)}
                       onRedo={() => handleRedoPage(res.pageNumber)}
+                      onMarkdownChange={handleBlockMarkdownChange}
                     />
                   ))
                 )}

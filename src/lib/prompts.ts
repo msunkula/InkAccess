@@ -230,3 +230,43 @@ export const buildMarkdownRefinePrompt = (markdown: string): string => `
                             4. Preserve all LaTeX (\\( inline \\) and \\[ display \\]) and every [[FIGURE n: ...]], [[DESCRIBE: ...]] and [[illegible...]] marker.
                             5. Return ONLY the refined Markdown without code fences.
                           `;
+
+/**
+ * Optional "Redraw" pass (redraw.ts): a clean SVG reconstruction of a cropped figure.
+ * `viewBox` matches the crop's aspect ratio; context fields are plain text (no LaTeX).
+ * Returns JSON {svg, confidence, notes}.
+ */
+export const buildFigureRedrawPrompt = (
+  viewBox: string,
+  context: { title?: string; alt?: string; description?: string } = {},
+): string => {
+  const hints = [
+    context.title ? `Title: ${context.title}` : '',
+    context.alt ? `Short description: ${context.alt}` : '',
+    context.description ? `Details: ${context.description}` : '',
+  ].filter(Boolean).map((l) => l.replace(/"/g, "'")).join('\n        ');
+  return `
+        You are redrawing a hand-drawn figure from lecture notes as a clean, accurate SVG diagram.
+        The attached image is the figure. Reproduce what is drawn (axes, curves, shapes, arrows,
+        points, labels) faithfully; do not add content that is not in the sketch and do not
+        "correct" the mathematics.
+        ${hints ? `\n        What the figure is about (from the notes):\n        ${hints}\n` : ''}
+        SVG RULES:
+        - One <svg> root with viewBox="${viewBox}" and xmlns="http://www.w3.org/2000/svg"; use the
+          whole viewBox, keeping the sketch's proportions and layout.
+        - Allowed elements only: svg, g, path, rect, circle, ellipse, line, polyline, polygon, text,
+          tspan, defs, marker. No images, no scripts, no styles, no foreignObject, no links, no CSS.
+        - Use presentation attributes (stroke, fill, stroke-width, font-size, text-anchor, ...), never
+          a style attribute. Black strokes on a transparent background; fill="none" for open shapes.
+        - Arrowheads: a <marker> inside <defs> referenced with marker-end="url(#id)".
+        - Labels: plain text with Unicode math (x², π, √, θ, ≤, →, subscripts like x₁); never LaTeX.
+          Keep labels readable (font-size about 28 to 40 viewBox units).
+        - Use single quotes for attribute values so the JSON stays readable.
+
+        Return JSON with:
+        - "svg": the complete SVG markup.
+        - "confidence": a number from 0 to 1, how faithfully the SVG matches the sketch (use a low value
+          when parts are unclear, very dense, or impossible to reproduce with simple shapes).
+        - "notes": optional, one short sentence about anything you could not reproduce.
+      `;
+};

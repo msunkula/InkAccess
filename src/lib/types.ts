@@ -51,7 +51,20 @@ export interface DiagramData {
   maskPoints?: NormPoint[];
   /** Figures with the same rowId that sit next to each other are shown side by side. */
   rowId?: string;
+  /** Sanitized SVG reconstruction from the optional Redraw pass (the sketch is always kept). */
+  redrawSvg?: string;
+  /** Model-reported confidence of the redraw, 0..1. */
+  redrawConfidence?: number;
+  /** Which version preview/export shows; defaults to 'image'. */
+  redrawView?: RedrawView;
+  /** Outcome of the last redraw: low-confidence redraws are listed in the review queue. */
+  redrawStatus?: RedrawStatus;
 }
+
+/** Per-figure view switch for redrawn figures. */
+export type RedrawView = 'image' | 'redrawn' | 'both';
+/** 'reviewed' = a low-confidence redraw a person has looked at (picked a view). */
+export type RedrawStatus = 'ok' | 'low-confidence' | 'failed' | 'reviewed';
 
 export interface ManualSelection {
   id: string;

@@ -39,6 +39,8 @@ export interface SessionSettings {
   diagramDetectionMode: DetectionMode;
   detectionEngine: DetectionEngine;
   snapToInk: boolean;
+  /** Optional SVG "Redraw" pass for figures (off by default). */
+  redrawFigures: boolean;
   noteLayoutFormat: LayoutFormat;
   stylingOptions: StylingOptions;
   speedPreset: SpeedPreset;
@@ -52,6 +54,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   diagramDetectionMode: 'auto',
   detectionEngine: 'gemini-ink',
   snapToInk: true,
+  redrawFigures: false,
   noteLayoutFormat: 'continuous',
   stylingOptions: {
     primaryColor: '#0c0d0d',
@@ -254,6 +257,7 @@ function settingsFrom(raw: unknown): SessionSettings {
     diagramDetectionMode: pick<DetectionMode>(s.diagramDetectionMode, d.diagramDetectionMode, ['manual', 'auto']),
     detectionEngine: pick<DetectionEngine>(s.detectionEngine, d.detectionEngine, ['gemini-ink', 'ink-only']),
     snapToInk: pick<boolean>(s.snapToInk, d.snapToInk),
+    redrawFigures: pick<boolean>(s.redrawFigures, d.redrawFigures),
     noteLayoutFormat: pick<LayoutFormat>(s.noteLayoutFormat, d.noteLayoutFormat, ['continuous', 'paginated']),
     stylingOptions: {
       primaryColor: pick<string>(styling.primaryColor, d.stylingOptions.primaryColor),

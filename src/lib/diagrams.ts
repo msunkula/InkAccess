@@ -14,6 +14,8 @@
 
 import { clampNumber, escapeAttr, escapeHtml } from './html.ts';
 import { ALT_TARGET_LENGTH, plainTitle } from './altText.ts';
+import { accessibleSvg } from './svg.ts';
+import type { RedrawView } from './types.ts';
 
 export interface SelectionLike {
   bounds: { ymin: number };
@@ -123,6 +125,14 @@ export interface RenderableDiagram {
   align?: 'left' | 'center' | 'right';
   wrap?: boolean;
   rowId?: string;
+  redrawSvg?: string;
+  redrawView?: RedrawView;
+}
+
+/** What a figure shows: 'image' unless a redraw exists and another view was chosen. */
+export function effectiveView(d: { redrawSvg?: string; redrawView?: RedrawView }): RedrawView {
+  if (!d.redrawSvg || !d.redrawSvg.trim()) return 'image';
+  return d.redrawView === 'redrawn' || d.redrawView === 'both' ? d.redrawView : 'image';
 }
 
 const DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]*$/i;
@@ -201,7 +211,21 @@ export function renderDiagramHtml(diag: RenderableDiagram, options: RenderDiagra
     ? `<figcaption${s('margin-top: 0.5em; font-size: 0.9em; color: #4a5568; text-align: left;')}>${captionParts.join('')}</figcaption>`
     : '';
 
-  return `<figure class="${classes}"${style ? ` style="${style}"` : ''}><img src="${src}" alt="${escapeAttr(alt)}"${imgStyle}>${figcaption}</figure>`;
+  const img = `<img src="${src}" alt="${escapeAttr(alt)}"${imgStyle}>`;
+  // Redrawn SVG (sanitized again here): instead of the image, or below it ("both")
+  let media = img;
+  const view = effectiveView(diag);
+  if (view !== 'image') {
+    const svg = accessibleSvg(diag.redrawSvg || '', {
+      label: view === 'both' ? `Redrawn version: ${alt}` : alt,
+    });
+    if (svg) {
+      const svgBox = `<div class="fig-svg"${s('display: block; max-width: 100%; margin: 0.5em auto 0;')}>${svg}</div>`;
+      media = view === 'both' ? `${img}${svgBox}` : svgBox;
+    }
+  }
+
+  return `<figure class="${classes}"${style ? ` style="${style}"` : ''}>${media}${figcaption}</figure>`;
 }
 
 /** Wrapper for figures shown side by side. */
