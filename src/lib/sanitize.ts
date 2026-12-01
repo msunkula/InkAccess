@@ -18,8 +18,9 @@ import DOMPurify from 'dompurify';
 import { escapeHtml } from './html.ts';
 
 const SANITIZE_CONFIG = {
-  ADD_TAGS: ['diagram-placeholder'],
-  ADD_ATTR: ['ymin', 'xmin', 'ymax', 'xmax', 'alt', 'id'],
+  // figure/figcaption/details/summary carry the semantic diagram markup (diagrams.ts)
+  ADD_TAGS: ['diagram-placeholder', 'figure', 'figcaption', 'details', 'summary'],
+  ADD_ATTR: ['ymin', 'xmin', 'ymax', 'xmax', 'alt', 'id', 'open'],
   FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'iframe', 'object', 'embed', 'base', 'meta', 'link'],
   ALLOW_DATA_ATTR: true,
 };

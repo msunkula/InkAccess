@@ -7,14 +7,12 @@
 import React from 'react';
 import {
   Loader2,
-  CheckCircle2,
   AlertCircle,
   Wand2,
   RefreshCw,
   Edit3,
   Copy,
   X,
-  Accessibility,
   AlertTriangle,
 } from 'lucide-react';
 import { cn } from '../lib/cn.ts';
@@ -79,6 +77,8 @@ export const ResultPageCard = ({
                     // Failed, cancelled or interrupted page: error card with a per-page retry
                     <div
                       key={res.pageNumber}
+                      id={`page-card-${res.pageNumber}`}
+                      tabIndex={-1}
                       role="group"
                       aria-label={`Page ${res.pageNumber} ${res.status === 'error' ? 'failed' : res.status}`}
                       className={cn(
@@ -115,7 +115,12 @@ export const ResultPageCard = ({
   );
 
   return (
-                    <div key={res.pageNumber} className="relative space-y-12 bg-white/5 rounded-[48px] p-16 border border-white/10">
+                    <div
+                      key={res.pageNumber}
+                      id={`page-card-${res.pageNumber}`}
+                      tabIndex={-1}
+                      className="relative space-y-12 bg-white/5 rounded-[48px] p-16 border border-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    >
                       {isProcessing && (
                         <div className="absolute inset-0 z-10 bg-black/40 backdrop-blur-[2px] rounded-[48px] flex items-center justify-center">
                           <div className="flex flex-col items-center gap-4">
@@ -144,27 +149,7 @@ export const ResultPageCard = ({
                                   <span className="text-xs font-black uppercase tracking-widest">Original Page {res.pageNumber}</span>
                                 </div>
                               </div>
-                              <div className="mt-8 p-6 bg-white/5 rounded-3xl border border-white/10">
-                                <h4 className="text-xs font-black uppercase tracking-[0.2em] text-stone-500 mb-4">Accessibility Status</h4>
-                                <div className="flex items-center gap-3">
-                                  {res.accessibilityIssues.length === 0 ? (
-                                    <span className="flex items-center gap-2 px-4 py-2 bg-emerald-500/10 text-emerald-500 text-xs font-black uppercase tracking-widest rounded-full border border-emerald-500/20">
-                                      <CheckCircle2 className="w-4 h-4" />
-                                      WCAG AA Pass
-                                    </span>
-                                  ) : (
-                                    <span className={cn(
-                                      "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest rounded-full border",
-                                      res.accessibilityIssues.some(i => i.type === 'error')
-                                        ? "bg-red-500/10 text-red-500 border-red-500/20"
-                                        : "bg-amber-500/10 text-amber-500 border-amber-500/20"
-                                    )}>
-                                      <AlertCircle className="w-4 h-4" />
-                                      {res.accessibilityIssues.length} Alerts
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
+                              {/* Accessibility status now lives in the document-wide Review queue */}
                             </div>
                           </div>
                         )}
@@ -292,6 +277,8 @@ export const ResultPageCard = ({
                                           <DiagramEditor
                                             key={diagId}
                                             diagram={diagram}
+                                            pageNumber={res.pageNumber}
+                                            pageMarkdown={res.markdown}
                                             onUpdate={(updates) => {
                                               setResults(prev => prev.map(p =>
                                                 p.pageNumber === res.pageNumber

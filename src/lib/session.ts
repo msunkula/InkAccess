@@ -12,6 +12,7 @@
 
 import type {
   ConversionMode,
+  DetectionEngine,
   DetectionMode,
   LayoutFormat,
   ManualSelection,
@@ -36,6 +37,8 @@ export const INTERRUPTED_MESSAGE =
 export interface SessionSettings {
   conversionMode: ConversionMode;
   diagramDetectionMode: DetectionMode;
+  detectionEngine: DetectionEngine;
+  snapToInk: boolean;
   noteLayoutFormat: LayoutFormat;
   stylingOptions: StylingOptions;
   speedPreset: SpeedPreset;
@@ -47,6 +50,8 @@ export interface SessionSettings {
 export const DEFAULT_SETTINGS: SessionSettings = {
   conversionMode: 'inline-diagrams',
   diagramDetectionMode: 'auto',
+  detectionEngine: 'gemini-ink',
+  snapToInk: true,
   noteLayoutFormat: 'continuous',
   stylingOptions: {
     primaryColor: '#0c0d0d',
@@ -247,6 +252,8 @@ function settingsFrom(raw: unknown): SessionSettings {
   return {
     conversionMode: pick<ConversionMode>(s.conversionMode, d.conversionMode, ['transcription', 'inline-diagrams', 'side-by-side']),
     diagramDetectionMode: pick<DetectionMode>(s.diagramDetectionMode, d.diagramDetectionMode, ['manual', 'auto']),
+    detectionEngine: pick<DetectionEngine>(s.detectionEngine, d.detectionEngine, ['gemini-ink', 'ink-only']),
+    snapToInk: pick<boolean>(s.snapToInk, d.snapToInk),
     noteLayoutFormat: pick<LayoutFormat>(s.noteLayoutFormat, d.noteLayoutFormat, ['continuous', 'paginated']),
     stylingOptions: {
       primaryColor: pick<string>(styling.primaryColor, d.stylingOptions.primaryColor),

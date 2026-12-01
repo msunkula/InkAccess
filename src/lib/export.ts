@@ -13,7 +13,7 @@
 
 import { escapeAttr, escapeHtml } from './html.ts';
 import { sanitizeHtml } from './sanitize.ts';
-import { renderDiagramHtml, replaceDiagramPlaceholders } from './diagrams.ts';
+import { renderDiagramHtml, renderFigureRow, renderPlaceholdersWithRows } from './diagrams.ts';
 import { getTemplateCss } from './templateCss.ts';
 import type { StylingOptions, DiagramData, PageResult, LayoutFormat } from './types.ts';
 
@@ -33,10 +33,12 @@ export const renderPageHtml = (
   const { selfStyled = false, sanitize = sanitizeHtml } = options;
   let pageHtml = page.htmlContent;
   if (conversionMode === 'inline-diagrams' && page.diagrams && page.diagrams.length > 0) {
-    pageHtml = replaceDiagramPlaceholders<DiagramData>(
+    // Figures that share a rowId and sit next to each other are grouped side by side
+    pageHtml = renderPlaceholdersWithRows<DiagramData>(
       pageHtml,
       page.diagrams,
-      diag => (selfStyled ? renderDiagramHtml(diag, { selfStyled: true }) : renderDiagramHtml(diag))
+      (diag, inRow) => renderDiagramHtml(diag, { selfStyled, inRow }),
+      inner => renderFigureRow(inner, { selfStyled })
     );
   }
   return sanitize(pageHtml);

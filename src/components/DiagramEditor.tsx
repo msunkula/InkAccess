@@ -16,21 +16,37 @@ import {
   RotateCcw,
   Wand2,
   RefreshCw,
-  Accessibility,
   AlertTriangle,
+  AlignLeft,
+  AlignCenter,
+  AlignRight,
 } from 'lucide-react';
 import { cn } from '../lib/cn.ts';
-import { generateContentWithRetry } from '../lib/gemini.ts';
-import { safeJsonParse } from '../lib/htmlCleanup.ts';
-import { buildDiagramRefinePrompt } from '../lib/prompts.ts';
-import type { DiagramData } from '../lib/types.ts';
+import { isAbortError } from '../lib/gemini.ts';
+import { formatErrorMessage } from '../lib/htmlCleanup.ts';
+import { describeFigure } from '../lib/describe.ts';
+import { parseDiagramIndex, MIN_DIAGRAM_WIDTH, MAX_DIAGRAM_WIDTH } from '../lib/diagrams.ts';
+import { altTextIssue, ALT_TARGET_LENGTH } from '../lib/altText.ts';
+import type { DiagramData, FigureAlign } from '../lib/types.ts';
+
+const ALIGN_OPTIONS: Array<{ value: FigureAlign; label: string; Icon: typeof AlignLeft }> = [
+  { value: 'left', label: 'Left', Icon: AlignLeft },
+  { value: 'center', label: 'Center', Icon: AlignCenter },
+  { value: 'right', label: 'Right', Icon: AlignRight },
+];
 
 export const DiagramEditor = ({
   diagram,
-  onUpdate
+  onUpdate,
+  pageMarkdown,
+  pageNumber
 }: {
   diagram: DiagramData;
   onUpdate: (updates: Partial<DiagramData>) => void;
+  /** Markdown of the page, sent as context when describing the figure with AI. */
+  pageMarkdown?: string;
+  /** Page number, used for the element id the review queue scrolls to. */
+  pageNumber?: number;
   key?: string;
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -39,6 +55,8 @@ export const DiagramEditor = ({
   const [brushSize, setBrushSize] = useState(20);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const [isRefining, setIsRefining] = useState(false);
+  const [refineError, setRefineError] = useState<string | null>(null);
+  const refineControllerRef = useRef<AbortController | null>(null);
 
   // Image filters
   const [contrast, setContrast] = useState(100);
@@ -69,6 +87,9 @@ export const DiagramEditor = ({
     img.src = history[historyIndex];
   }, [historyIndex, history, contrast, brightness, isInverted]);
 
+  // Cancel an in-flight AI description when the editor goes away
+  useEffect(() => () => refineControllerRef.current?.abort(), []);
+
   const addToHistory = (newBase64: string) => {
     const newHistory = history.slice(0, historyIndex + 1);
     newHistory.push(newBase64);
@@ -77,44 +98,37 @@ export const DiagramEditor = ({
     onUpdate({ editedBase64: newBase64 });
   };
 
+  // Context-aware description: the crop plus the page text around this figure's marker
   const refineWithAI = async () => {
     if (isRefining) return;
     setIsRefining(true);
+    setRefineError(null);
+    const controller = new AbortController();
+    refineControllerRef.current = controller;
 
     try {
-      const imageBase64 = diagram.editedBase64.split(',')[1];
-
-      const prompt = buildDiagramRefinePrompt();
-
-      const response = await generateContentWithRetry({
-        contents: [
-          {
-            parts: [
-              { text: prompt },
-              { inlineData: { mimeType: "image/png", data: imageBase64 } }
-            ]
-          }
-        ],
-        config: {
-          responseMimeType: "application/json"
-        }
+      const index = parseDiagramIndex(diagram.id);
+      const described = await describeFigure({
+        cropBase64: diagram.editedBase64,
+        pageMarkdown: pageMarkdown || '',
+        figureIndex: index >= 0 ? index : 0,
+        userAlt: diagram.alt,
+        signal: controller.signal
       });
-
-      const data = safeJsonParse<{ refinedAlt?: unknown; suggestedTitle?: unknown }>(response.text, {});
       const updates: Partial<DiagramData> = {};
-      if (typeof data.refinedAlt === 'string' && data.refinedAlt.trim()) {
-        updates.alt = data.refinedAlt.trim();
-      }
-      // Keep the suggested title instead of discarding it
-      if (typeof data.suggestedTitle === 'string' && data.suggestedTitle.trim()) {
-        updates.title = data.suggestedTitle.trim().slice(0, 200);
-      }
+      if (described.alt) updates.alt = described.alt;
+      if (described.title) updates.title = described.title.slice(0, 200);
+      if (described.description) updates.description = described.description;
       if (Object.keys(updates).length > 0) {
         onUpdate(updates);
       }
     } catch (err) {
-      console.error('AI Refinement error:', err);
+      if (!isAbortError(err)) {
+        console.error('AI Refinement error:', err);
+        setRefineError(formatErrorMessage(err, 'Could not describe this figure.'));
+      }
     } finally {
+      if (refineControllerRef.current === controller) refineControllerRef.current = null;
       setIsRefining(false);
     }
   };
@@ -192,8 +206,19 @@ export const DiagramEditor = ({
     ctx.fill();
   };
 
+  const align: FigureAlign = diagram.align || 'center';
+  const altIssue = altTextIssue(diagram.alt || '');
+  const altLength = (diagram.alt || '').trim().length;
+  const fieldId = `diagram-${pageNumber ?? 'x'}-${diagram.id}`;
+  const inputClass = "w-full bg-white border border-stone-200 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500/50 transition-all shadow-inner";
+  const labelClass = "text-[10px] font-black uppercase tracking-widest text-stone-500";
+
   return (
-    <div className="group relative bg-stone-50 rounded-2xl p-6 border border-stone-200 my-8 transition-all hover:shadow-md">
+    <div
+      id={pageNumber !== undefined ? `diagram-${pageNumber}-${diagram.id}` : undefined}
+      tabIndex={-1}
+      className="group relative bg-stone-50 rounded-2xl p-6 border border-stone-200 my-8 transition-all hover:shadow-md focus:outline-none focus:ring-2 focus:ring-amber-400"
+    >
       {(diagram.needsReview || diagram.title) && (
         <div className="flex flex-wrap items-center gap-3 mb-4">
           {diagram.title && (
@@ -203,7 +228,9 @@ export const DiagramEditor = ({
             <span
               role="status"
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-black uppercase tracking-widest"
-              title="This diagram was inserted automatically because the model did not place it. Check its position and description."
+              title={diagram.autoDetected
+                ? 'This figure was found automatically from the ink. Check that it is a real diagram, its position and description.'
+                : 'This diagram was placed or described automatically. Check its position and description.'}
             >
               <AlertTriangle className="w-3 h-3" aria-hidden="true" />
               Needs review
@@ -221,7 +248,7 @@ export const DiagramEditor = ({
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-4">
           <button
             onClick={() => setIsErasing(!isErasing)}
             className={cn(
@@ -251,17 +278,56 @@ export const DiagramEditor = ({
           <div className="h-4 w-px bg-stone-300 mx-2" />
 
           <div className="flex items-center gap-2">
-            <Minimize2 className="w-4 h-4 text-stone-400" />
+            <Minimize2 className="w-4 h-4 text-stone-400" aria-hidden="true" />
             <input
               type="range"
-              min="10"
-              max="300"
-              value={diagram.width}
+              min={MIN_DIAGRAM_WIDTH}
+              max={MAX_DIAGRAM_WIDTH}
+              step="5"
+              value={Math.min(MAX_DIAGRAM_WIDTH, Math.max(MIN_DIAGRAM_WIDTH, diagram.width))}
               onChange={(e) => onUpdate({ width: parseInt(e.target.value) })}
+              aria-label="Figure width (percent of the text column)"
               className="w-32 accent-emerald-500"
             />
-            <Maximize2 className="w-4 h-4 text-stone-400" />
-            <span className="text-[10px] font-bold text-stone-400 ml-2">{diagram.width}%</span>
+            <Maximize2 className="w-4 h-4 text-stone-400" aria-hidden="true" />
+            <span className="text-[10px] font-bold text-stone-400 ml-2">{Math.min(MAX_DIAGRAM_WIDTH, diagram.width)}%</span>
+          </div>
+
+          <div className="h-4 w-px bg-stone-300 mx-2" />
+
+          <div className="flex items-center gap-1" role="group" aria-label="Figure alignment">
+            {ALIGN_OPTIONS.map(({ value, label, Icon }) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => onUpdate(value === 'center' ? { align: value, wrap: false } : { align: value })}
+                aria-pressed={align === value}
+                title={`Align ${label.toLowerCase()}`}
+                className={cn(
+                  "p-1.5 rounded-lg transition-colors",
+                  align === value ? "bg-emerald-500 text-white" : "bg-stone-200 text-stone-600 hover:bg-stone-300"
+                )}
+              >
+                <Icon className="w-4 h-4" aria-hidden="true" />
+                <span className="sr-only">{label}</span>
+              </button>
+            ))}
+            <label
+              className={cn(
+                "flex items-center gap-1.5 ml-2 text-[10px] font-bold uppercase tracking-widest",
+                align === 'center' ? "text-stone-300 cursor-not-allowed" : "text-stone-500 cursor-pointer"
+              )}
+              title="Let text flow beside the figure (left or right alignment only)"
+            >
+              <input
+                type="checkbox"
+                checked={!!diagram.wrap && align !== 'center'}
+                disabled={align === 'center'}
+                onChange={(e) => onUpdate({ wrap: e.target.checked })}
+                className="accent-emerald-500"
+              />
+              Wrap text
+            </label>
           </div>
 
           <div className="h-4 w-px bg-stone-300 mx-2" />
@@ -269,13 +335,14 @@ export const DiagramEditor = ({
           <button
             onClick={refineWithAI}
             disabled={isRefining}
+            title="Write a title, description and short alt text using the figure and the page text around it"
             className={cn(
               "p-2 rounded-lg transition-all flex items-center gap-2 text-xs font-bold uppercase tracking-widest",
               isRefining ? "bg-indigo-500/20 text-indigo-400" : "bg-indigo-500 text-white hover:bg-indigo-600 shadow-lg shadow-indigo-500/20"
             )}
           >
             {isRefining ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
-            {isRefining ? "Refining..." : "Refine with AI"}
+            {isRefining ? "Describing..." : "Refine with AI"}
           </button>
         </div>
 
@@ -327,6 +394,12 @@ export const DiagramEditor = ({
           </button>
         </div>
       </div>
+
+      {refineError && (
+        <p role="alert" className="mb-4 text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+          {refineError}
+        </p>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6 bg-stone-100 p-4 rounded-xl border border-stone-200">
         <div className="space-y-2">
@@ -385,10 +458,10 @@ export const DiagramEditor = ({
           onTouchMove={draw}
           onTouchEnd={stopDrawing}
           style={{
-            width: `${diagram.width}%`,
+            width: `${Math.min(MAX_DIAGRAM_WIDTH, diagram.width)}%`,
             height: 'auto',
             display: 'block',
-            margin: '0 auto'
+            margin: align === 'left' ? '0 auto 0 0' : align === 'right' ? '0 0 0 auto' : '0 auto'
           }}
         />
         {isErasing && (
@@ -407,39 +480,73 @@ export const DiagramEditor = ({
       </div>
 
       <div className="mt-6 space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-stone-500">
-            <Type className="w-4 h-4" />
-            <span className="text-xs font-black uppercase tracking-widest">Accessibility Description</span>
-          </div>
-          {diagram.alt && (
-            <span className="text-[10px] font-bold text-emerald-500 bg-emerald-500/10 px-2 py-0.5 rounded-full">
-              Description Active
+        <div className="flex items-center gap-2 text-stone-500">
+          <Type className="w-4 h-4" aria-hidden="true" />
+          <span className="text-xs font-black uppercase tracking-widest">Accessibility</span>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label htmlFor={`${fieldId}-alt`} className={labelClass}>Alt text (short, plain words)</label>
+            <span className={cn("text-[10px] font-bold", altLength > ALT_TARGET_LENGTH ? "text-amber-600" : "text-stone-400")}>
+              {altLength}/{ALT_TARGET_LENGTH}
             </span>
+          </div>
+          <textarea
+            id={`${fieldId}-alt`}
+            value={diagram.alt}
+            onChange={(e) => onUpdate({ alt: e.target.value })}
+            placeholder="One sentence saying what the figure shows, e.g. Graph of a parabola opening upward."
+            aria-describedby={altIssue ? `${fieldId}-alt-issue` : undefined}
+            rows={2}
+            className={cn(inputClass, "resize-y min-h-[60px]")}
+          />
+          {altIssue && (
+            <p id={`${fieldId}-alt-issue`} className="flex items-start gap-1.5 text-[11px] text-amber-700">
+              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" aria-hidden="true" />
+              {altIssue}
+            </p>
           )}
         </div>
 
-        <textarea
-          value={diagram.alt}
-          onChange={(e) => onUpdate({ alt: e.target.value })}
-          placeholder="Describe this diagram in detail (axes, labels, trends, etc.) for someone who cannot see it..."
-          className="w-full bg-white border border-stone-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500/50 transition-all min-h-[100px] shadow-inner"
-        />
-
-        {diagram.alt && (
-          <div className="bg-stone-50 rounded-xl p-5 border border-stone-200/60 shadow-sm">
-            <div className="flex items-center gap-2 mb-3">
-              <div className="w-1 h-4 bg-emerald-500 rounded-full" />
-              <span className="text-[10px] font-black uppercase tracking-[0.15em] text-stone-400">Final Document Preview</span>
-            </div>
-            <div className="text-xs text-stone-600 leading-relaxed italic border-l-2 border-stone-300 pl-4">
-              <strong className="not-italic text-stone-800 uppercase text-[10px] tracking-wider block mb-1">Visual Description:</strong>
-              {diagram.alt}
-            </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="space-y-1.5">
+            <label htmlFor={`${fieldId}-title`} className={labelClass}>Title (shown under the figure)</label>
+            <input
+              id={`${fieldId}-title`}
+              type="text"
+              value={diagram.title || ''}
+              onChange={(e) => onUpdate({ title: e.target.value })}
+              placeholder="e.g. Graph of \(y = x^2\)"
+              className={inputClass}
+            />
           </div>
-        )}
+          <div className="space-y-1.5">
+            <label htmlFor={`${fieldId}-caption`} className={labelClass}>Caption (optional)</label>
+            <input
+              id={`${fieldId}-caption`}
+              type="text"
+              value={diagram.caption || ''}
+              onChange={(e) => onUpdate({ caption: e.target.value })}
+              placeholder="e.g. Figure 1"
+              className={inputClass}
+            />
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor={`${fieldId}-desc`} className={labelClass}>Detailed description</label>
+          <textarea
+            id={`${fieldId}-desc`}
+            value={diagram.description || ''}
+            onChange={(e) => onUpdate({ description: e.target.value })}
+            placeholder="2-5 sentences: axes, labels, values, trends and what the figure shows. Math like \(x^2\) is allowed."
+            className={cn(inputClass, "min-h-[100px] resize-y")}
+          />
+        </div>
+
         <p className="text-[10px] text-stone-400 leading-relaxed">
-          This description is mandatory for WCAG compliance. It will be rendered as a styled box directly below the image in your exported document.
+          The alt text is read by screen readers in place of the image, so keep it short and free of LaTeX. The title and caption appear under the figure, and the detailed description sits in an expandable "Detailed description" section.
         </p>
       </div>
     </div>

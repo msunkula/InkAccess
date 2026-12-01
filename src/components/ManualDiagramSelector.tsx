@@ -11,6 +11,7 @@ import {
   Trash2,
   Wand2,
   RefreshCw,
+  Magnet,
 } from 'lucide-react';
 import { cn } from '../lib/cn.ts';
 import { generateContentWithRetry } from '../lib/gemini.ts';
@@ -22,12 +23,17 @@ export const ManualDiagramSelector = ({
   pageImage,
   selections,
   onUpdate,
-  onError
+  onError,
+  snapToInk,
+  onSnapToInkChange
 }: {
   pageImage: string;
   selections: ManualSelection[];
   onUpdate: (selections: ManualSelection[]) => void;
   onError?: (err: string) => void;
+  /** "Snap to ink": boxes are fitted to the strokes they cover when diagrams are cropped. */
+  snapToInk?: boolean;
+  onSnapToInkChange?: (value: boolean) => void;
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -36,7 +42,7 @@ export const ManualDiagramSelector = ({
   const [tool, setTool] = useState<'lasso' | 'rect'>('lasso');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dragMode, setDragMode] = useState<'none' | 'move' | 'resize-tl' | 'resize-tr' | 'resize-bl' | 'resize-br'>('none');
-  const [dragStart, setDragStart] = useState<{ x: number; y: number; bounds: ManualSelection['bounds'] } | null>(null);
+  const [dragStart, setDragStart] = useState<{ x: number; y: number; bounds: ManualSelection['bounds']; points: ManualSelection['points'] } | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -62,7 +68,8 @@ export const ManualDiagramSelector = ({
         const { xmin, ymin, xmax, ymax } = sel.bounds;
 
         ctx.beginPath();
-        ctx.strokeStyle = isSelected ? '#34d399' : '#10b981'; // emerald-400 vs emerald-500
+        // Ink-detected boxes (not confirmed by the model or the user) are amber
+        ctx.strokeStyle = isSelected ? '#34d399' : sel.autoDetected ? '#f59e0b' : '#10b981'; // emerald-400 / amber-500 / emerald-500
         ctx.lineWidth = isSelected ? 4 : 2;
         ctx.setLineDash(isSelected ? [] : [5, 5]);
 
@@ -79,9 +86,20 @@ export const ManualDiagramSelector = ({
           );
         }
         ctx.stroke();
-        ctx.fillStyle = isSelected ? 'rgba(52, 211, 153, 0.15)' : 'rgba(16, 185, 129, 0.1)';
+        ctx.fillStyle = isSelected ? 'rgba(52, 211, 153, 0.15)' : sel.autoDetected ? 'rgba(245, 158, 11, 0.1)' : 'rgba(16, 185, 129, 0.1)';
         ctx.fill();
         ctx.setLineDash([]);
+
+        // Selected lasso: show the polygon inside the bounding box
+        if (isSelected && sel.lasso && sel.points.length > 2) {
+          ctx.beginPath();
+          ctx.strokeStyle = 'rgba(52, 211, 153, 0.7)';
+          ctx.lineWidth = 2;
+          ctx.moveTo(sel.points[0].x * canvas.width / 1000, sel.points[0].y * canvas.height / 1000);
+          sel.points.forEach(p => ctx.lineTo(p.x * canvas.width / 1000, p.y * canvas.height / 1000));
+          ctx.closePath();
+          ctx.stroke();
+        }
 
         if (isSelected) {
           // Draw handles
@@ -212,32 +230,33 @@ export const ManualDiagramSelector = ({
       if (sel) {
         const handleSize = 15; // Larger hit area
         const { xmin, ymin, xmax, ymax } = sel.bounds;
+        const start = { x, y, bounds: { ...sel.bounds }, points: sel.points };
 
         if (Math.abs(x - xmin) < handleSize && Math.abs(y - ymin) < handleSize) {
           setDragMode('resize-tl');
-          setDragStart({ x, y, bounds: { ...sel.bounds } });
+          setDragStart(start);
           return;
         }
         if (Math.abs(x - xmax) < handleSize && Math.abs(y - ymin) < handleSize) {
           setDragMode('resize-tr');
-          setDragStart({ x, y, bounds: { ...sel.bounds } });
+          setDragStart(start);
           return;
         }
         if (Math.abs(x - xmin) < handleSize && Math.abs(y - ymax) < handleSize) {
           setDragMode('resize-bl');
-          setDragStart({ x, y, bounds: { ...sel.bounds } });
+          setDragStart(start);
           return;
         }
         if (Math.abs(x - xmax) < handleSize && Math.abs(y - ymax) < handleSize) {
           setDragMode('resize-br');
-          setDragStart({ x, y, bounds: { ...sel.bounds } });
+          setDragStart(start);
           return;
         }
 
         // Check for move hit
         if (x >= xmin && x <= xmax && y >= ymin && y <= ymax) {
           setDragMode('move');
-          setDragStart({ x, y, bounds: { ...sel.bounds } });
+          setDragStart(start);
           return;
         }
       }
@@ -252,7 +271,7 @@ export const ManualDiagramSelector = ({
     if (hit) {
       setSelectedId(hit.id);
       setDragMode('move');
-      setDragStart({ x, y, bounds: { ...hit.bounds } });
+      setDragStart({ x, y, bounds: { ...hit.bounds }, points: hit.points });
     } else {
       setSelectedId(null);
       setIsDrawing(true);
@@ -293,16 +312,21 @@ export const ManualDiagramSelector = ({
         newBounds.ymax = Math.max(dragStart.bounds.ymin + 10, dragStart.bounds.ymax + dy);
       }
 
-      const updatedSelections = selections.map(s =>
-        s.id === selectedId ? {
-          ...s, bounds: newBounds, points: [
-            { x: newBounds.xmin, y: newBounds.ymin },
-            { x: newBounds.xmax, y: newBounds.ymin },
-            { x: newBounds.xmax, y: newBounds.ymax },
-            { x: newBounds.xmin, y: newBounds.ymax }
-          ]
-        } : s
-      );
+      const rectPoints = [
+        { x: newBounds.xmin, y: newBounds.ymin },
+        { x: newBounds.xmax, y: newBounds.ymin },
+        { x: newBounds.xmax, y: newBounds.ymax },
+        { x: newBounds.xmin, y: newBounds.ymax }
+      ];
+      const updatedSelections = selections.map(s => {
+        if (s.id !== selectedId) return s;
+        // Moving a lasso keeps its shape; resizing turns it into a rectangle
+        if (dragMode === 'move' && s.lasso) {
+          return { ...s, bounds: newBounds, points: dragStart.points.map(p => ({ x: p.x + dx, y: p.y + dy })) };
+        }
+        // An edited box has been checked by the user
+        return { ...s, bounds: newBounds, points: rectPoints, lasso: false, autoDetected: false };
+      });
       onUpdate(updatedSelections);
       return;
     }
@@ -358,15 +382,18 @@ export const ManualDiagramSelector = ({
     const ymax = Math.max(...currentPoints.map(p => p.y));
 
     const newId = `manual-${Math.random().toString(36).substr(2, 9)}`;
+    // A lasso needs at least a triangle to clip to; shorter strokes behave like a rectangle
+    const isLasso = tool === 'lasso' && currentPoints.length >= 3;
     const newSelection: ManualSelection = {
       id: newId,
-      points: tool === 'lasso' ? currentPoints : [
+      points: isLasso ? currentPoints : [
         { x: xmin, y: ymin },
         { x: xmax, y: ymin },
         { x: xmax, y: ymax },
         { x: xmin, y: ymax }
       ],
-      bounds: { xmin, ymin, xmax, ymax }
+      bounds: { xmin, ymin, xmax, ymax },
+      ...(isLasso ? { lasso: true } : {})
     };
 
     onUpdate([...selections, newSelection]);
@@ -386,6 +413,8 @@ export const ManualDiagramSelector = ({
               tool === 'lasso' ? "bg-emerald-500 text-black" : "hover:bg-white/10 text-stone-400"
             )}
             title="Lasso Tool"
+            aria-label="Lasso tool (crop follows the drawn outline)"
+            aria-pressed={tool === 'lasso'}
           >
             <Wand2 className="w-5 h-5" />
           </button>
@@ -396,6 +425,8 @@ export const ManualDiagramSelector = ({
               tool === 'rect' ? "bg-emerald-500 text-black" : "hover:bg-white/10 text-stone-400"
             )}
             title="Rectangle Tool"
+            aria-label="Rectangle tool"
+            aria-pressed={tool === 'rect'}
           >
             <Maximize2 className="w-5 h-5" />
           </button>
@@ -404,6 +435,7 @@ export const ManualDiagramSelector = ({
             onClick={() => onUpdate([])}
             className="p-2 rounded-lg hover:bg-red-500/20 text-red-400 transition-all"
             title="Clear All"
+            aria-label="Clear all selections"
           >
             <Trash2 className="w-5 h-5" />
           </button>
@@ -421,9 +453,31 @@ export const ManualDiagramSelector = ({
             {isAutoDetecting ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Wand2 className="w-3 h-3" />}
             {isAutoDetecting ? "Detecting..." : "AI Auto-Detect"}
           </button>
+
+          {onSnapToInkChange && (
+            <>
+              <div className="w-px h-6 bg-white/10 mx-2" />
+              <label
+                className="flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-stone-400 cursor-pointer select-none"
+                title="Fit each box to the pen strokes it covers when the diagram is cropped"
+              >
+                <input
+                  type="checkbox"
+                  checked={snapToInk !== false}
+                  onChange={(e) => onSnapToInkChange(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <Magnet className="w-3 h-3" aria-hidden="true" />
+                Snap to ink
+              </label>
+            </>
+          )}
         </div>
         <div className="text-[10px] font-bold uppercase tracking-widest text-stone-500 flex items-center gap-4">
           <span className="text-emerald-500/60">Click to select • Drag to move/resize</span>
+          {selections.some(s => s.autoDetected) && (
+            <span className="text-amber-400/80">Amber = found from ink, please check</span>
+          )}
           <span>{selections.length} Diagrams Selected</span>
         </div>
       </div>

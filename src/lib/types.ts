@@ -19,14 +19,38 @@ export interface AccessibilityIssue {
   message: string;
 }
 
+export type FigureAlign = 'left' | 'center' | 'right';
+
+/** A normalized (0-1000) page point. */
+export interface NormPoint {
+  x: number;
+  y: number;
+}
+
 export interface DiagramData {
   id: string;
   originalBase64: string;
   editedBase64: string;
+  /** Short, plain-words alt text (about 125 characters, no LaTeX). */
   alt: string;
-  width: number; // percentage 0-100
-  title?: string; // short title suggested by "Refine with AI"
-  needsReview?: boolean; // true when the model omitted this diagram and it was placed automatically
+  width: number; // percentage of the text column, 10-100
+  /** Short visible title (about 12 words); may contain \( \) math. */
+  title?: string;
+  /** Detailed description (2-5 sentences); may contain \( \) math. Shown in a <details> block. */
+  description?: string;
+  /** Optional visible caption written by the user. */
+  caption?: string;
+  needsReview?: boolean; // true when the figure was placed/described automatically and should be checked
+  /** True when the figure came from the ink-based detector rather than the model or the user. */
+  autoDetected?: boolean;
+  /** Horizontal placement; defaults to 'center'. */
+  align?: FigureAlign;
+  /** Let text flow beside a left/right aligned figure (un-floated on narrow screens). */
+  wrap?: boolean;
+  /** Lasso polygon (normalized page coordinates) the crop was clipped to. */
+  maskPoints?: NormPoint[];
+  /** Figures with the same rowId that sit next to each other are shown side by side. */
+  rowId?: string;
 }
 
 export interface ManualSelection {
@@ -34,6 +58,10 @@ export interface ManualSelection {
   points: { x: number; y: number }[]; // Normalized 0-1000
   bounds: { xmin: number; ymin: number; xmax: number; ymax: number }; // Normalized 0-1000
   alt?: string;
+  /** True for freehand lasso selections: the crop is clipped to `points`. */
+  lasso?: boolean;
+  /** True when found by the ink-based detector (not by the model or the user). */
+  autoDetected?: boolean;
 }
 
 export interface PagePreview {
@@ -64,6 +92,8 @@ export interface PageResult {
 export type ConversionMode = 'transcription' | 'inline-diagrams' | 'side-by-side';
 /** How diagrams are located on a page in inline-diagrams mode. */
 export type DetectionMode = 'manual' | 'auto';
+/** Auto-detect engine: Gemini boxes cross-checked with ink regions, or ink regions only (no API call). */
+export type DetectionEngine = 'gemini-ink' | 'ink-only';
 /** Document layout for preview/export. */
 export type LayoutFormat = 'continuous' | 'paginated';
 export type SpeedPreset = 'turbo' | 'quality';

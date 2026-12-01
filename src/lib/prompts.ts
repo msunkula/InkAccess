@@ -165,6 +165,33 @@ export const buildDiagramRefinePrompt = (): string => `
         }
       `;
 
+/** Marker that shows the describe pass where the figure sits in the page text. */
+export const THIS_FIGURE_MARKER = '>>> THIS FIGURE <<<';
+
+/**
+ * Context-aware figure description (describe.ts). `pageContext` is the page Markdown with this
+ * figure's marker replaced by THIS_FIGURE_MARKER; returns JSON {title, description}.
+ */
+export const buildFigureDescribePrompt = (pageContext: string, userAlt?: string): string => `
+        You are writing accessible descriptions for a figure cropped from handwritten lecture notes.
+        The attached image is the figure. Below is the transcribed text of the page it comes from;
+        the line "${THIS_FIGURE_MARKER}" shows exactly where this figure appears. Use the surrounding
+        text to understand what the figure shows (the topic, the variables, what it illustrates), but
+        describe only what is drawn in the figure.
+        ${userAlt ? `\n        The author described it as: "${userAlt.replace(/"/g, "'")}". Respect this when it agrees with the image.\n` : ''}
+        PAGE TEXT:
+        """
+        ${pageContext || '(no transcribed text available)'}
+        """
+
+        Return JSON with exactly two fields:
+        - "title": a short title of at most 12 words naming what the figure shows (for example "Graph of \\\\(y = x^2\\\\) on \\\\([-2, 2]\\\\)"). Math may use \\\\( \\\\) delimiters.
+        - "description": 2 to 5 sentences for someone who cannot see the figure: the type of figure, axes and labels,
+          key points, shapes, trends and how it relates to the surrounding text. Math may use \\\\( \\\\) delimiters.
+        Do not start with "This image shows". Do not quote long passages of the page text. Ignore stray marks and
+        neighbouring handwriting that is not part of the figure. In JSON strings, escape every backslash as \\\\.
+      `;
+
 /** "Request AI Changes" applied to one page's Markdown. */
 export const buildApplyChangesPrompt = (userRequest: string, markdown: string): string => `
           You are an expert academic editor for accessible lecture notes written in Markdown with LaTeX math.

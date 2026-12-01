@@ -10,6 +10,7 @@ import {
   parseDiagramIndex,
   reconcilePlaceholders,
   renderDiagramHtml,
+  renderPlaceholdersWithRows,
   replaceDiagramPlaceholders,
   safeImageSrc,
   splitByPlaceholders,
@@ -108,13 +109,62 @@ test('renderDiagramHtml escapes alt text everywhere and rejects non-image source
   });
   assert.ok(!html.includes('<script>'));
   assert.ok(html.includes('alt="&lt;script&gt;alert(1)&lt;/script&gt; &quot;quoted&quot; &amp; more"'));
-  assert.ok(html.includes('<span>&lt;script&gt;'));
-  assert.ok(html.includes('width: 300%'), 'width is clamped to the editor maximum');
+  assert.ok(html.startsWith('<figure class="diagram align-center"'));
+  assert.ok(html.includes('width: 100%'), 'width is clamped to the column width');
+  assert.ok(!html.includes('<figcaption'), 'short alt only: no caption');
   assert.equal(safeImageSrc('javascript:alert(1)'), '');
   assert.equal(safeImageSrc('data:image/svg+xml;base64,PHN2Zz4='), '');
   const styled = renderDiagramHtml({ id: 'd', editedBase64: 'x', alt: 'a<b', width: 50 }, { selfStyled: true });
   assert.ok(styled.includes('src=""'));
-  assert.ok(styled.includes('a&lt;b'));
+  assert.ok(styled.includes('alt="a&lt;b"'));
+  assert.ok(styled.includes('width: 50%'));
+});
+
+test('renderDiagramHtml: title, caption and details description are escaped', () => {
+  const html = renderDiagramHtml({
+    id: 'd',
+    editedBase64: 'data:image/png;base64,AAAA',
+    alt: 'Graph of a parabola.',
+    title: 'Graph of a <b>parabola</b>',
+    caption: 'Figure 1 & notes',
+    description: 'The curve \\(y = x^2\\) opens <up>.',
+    width: 60,
+    align: 'left',
+    wrap: true,
+  });
+  assert.ok(html.includes('class="diagram align-left wrap"'));
+  assert.ok(html.includes('<span class="fig-title">Graph of a &lt;b&gt;parabola&lt;/b&gt;</span>'));
+  assert.ok(html.includes('<span class="fig-caption">Figure 1 &amp; notes</span>'));
+  assert.ok(html.includes('<summary>Detailed description</summary>'));
+  assert.ok(html.includes('\\(y = x^2\\) opens &lt;up&gt;.'));
+  assert.ok(!html.includes('<up>'));
+});
+
+test('renderDiagramHtml hides a title that repeats the alt, and moves a long legacy alt to details', () => {
+  const same = renderDiagramHtml({ id: 'd', editedBase64: '', alt: 'Graph of y squared', title: 'Graph of \\(y^2\\)', width: 100 });
+  assert.ok(same.includes('class="fig-title" aria-hidden="true"'));
+  const longAlt = 'A long legacy description. '.repeat(8).trim();
+  const legacy = renderDiagramHtml({ id: 'd', editedBase64: '', alt: longAlt, width: 100 });
+  assert.ok(legacy.includes('<div class="fig-desc">' + longAlt + '</div>'));
+  const centeredWrap = renderDiagramHtml({ id: 'd', editedBase64: '', alt: 'x', width: 40, wrap: true });
+  assert.ok(centeredWrap.includes('class="diagram align-center"'), 'wrap needs left/right alignment');
+});
+
+test('renderPlaceholdersWithRows groups adjacent placeholders that share a row', () => {
+  const ph = (id: string) => `<diagram-placeholder id="${id}" data-desc="x"></diagram-placeholder>`;
+  const html = `<p>a</p>${ph('diag-0')}\n${ph('diag-1')}<p>b</p>${ph('diag-2')}${ph('diag-9')}`;
+  const diagrams = [
+    { id: 'diag-0', rowId: 'row-diag-0' },
+    { id: 'diag-1', rowId: 'row-diag-0' },
+    { id: 'diag-2', rowId: 'row-diag-0' },
+  ];
+  const out = renderPlaceholdersWithRows(
+    html,
+    diagrams,
+    (d, inRow) => `[${d.id}${inRow ? '*' : ''}]`,
+    (inner) => `<row>${inner}</row>`,
+  );
+  assert.equal(out, `<p>a</p><row>[diag-0*][diag-1*]</row><p>b</p>[diag-2]${ph('diag-9')}`);
 });
 
 test('replaceDiagramPlaceholders uses a function replacer (no $& expansion)', () => {

@@ -40,10 +40,11 @@ import { buildApplyChangesPrompt } from './lib/prompts.ts';
 import { buildPageHtml, cleanModelMarkdown, restoreMissingFigures } from './lib/markdown.ts';
 import { parseDiagramIndex } from './lib/diagrams.ts';
 import { checkAccessibility } from './lib/accessibility.ts';
-import { autoDetectDiagrams } from './lib/detection.ts';
+import { detectPageDiagrams } from './lib/detection.ts';
+import { insertNoteAfterFigure, shortenedAlt } from './lib/review.ts';
 import { extractDocTitle, deriveBaseFileName, buildExportHtml } from './lib/export.ts';
 import { convertPage } from './lib/pipeline.ts';
-import type { StylingOptions, ManualSelection, PagePreview, PageResult } from './lib/types.ts';
+import type { StylingOptions, ManualSelection, PagePreview, PageResult, DetectionEngine } from './lib/types.ts';
 import {
   SessionFormatError,
   createSessionId,
@@ -68,6 +69,7 @@ import { UploadStep } from './components/UploadStep';
 import { ProcessingStudio } from './components/ProcessingStudio';
 import { ResultPageCard } from './components/ResultPageCard';
 import { EditHtmlModal } from './components/EditHtmlModal';
+import { ReviewQueue } from './components/ReviewQueue';
 
 declare global {
   interface Window {
@@ -107,6 +109,10 @@ export default function App() {
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview');
   const [conversionMode, setConversionMode] = useState<'transcription' | 'inline-diagrams' | 'side-by-side'>('inline-diagrams');
   const [diagramDetectionMode, setDiagramDetectionMode] = useState<'manual' | 'auto'>('auto');
+  // Auto-detection engine: model boxes cross-checked with the page ink (default), or ink only (no API call)
+  const [detectionEngine, setDetectionEngine] = useState<DetectionEngine>('gemini-ink');
+  // Tighten diagram boxes to the ink they contain before cropping
+  const [snapToInk, setSnapToInk] = useState(true);
   const [noteLayoutFormat, setNoteLayoutFormat] = useState<'continuous' | 'paginated'>('continuous');
   const [customizeSubMode, setCustomizeSubMode] = useState<'inline' | 'notes'>('inline');
   const [originalFileBase64, setOriginalFileBase64] = useState<string | null>(null);
@@ -189,7 +195,7 @@ export default function App() {
       const record = serializeSession({
         id: sessionId,
         createdAt: sessionCreatedAtRef.current ?? undefined,
-        settings: { conversionMode, diagramDetectionMode, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
+        settings: { conversionMode, diagramDetectionMode, detectionEngine, snapToInk, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
         originalFileName,
         originalFileBase64,
         thumbnail: sessionThumbnail,
@@ -221,7 +227,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [
     sessionId, previews, manualSelections, results, detectionWarnings,
-    conversionMode, diagramDetectionMode, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName,
+    conversionMode, diagramDetectionMode, detectionEngine, snapToInk, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName,
     originalFileName, originalFileBase64, sessionThumbnail, conversionInProgress
   ]);
 
@@ -260,6 +266,8 @@ export default function App() {
     const s = record.settings;
     setConversionMode(s.conversionMode);
     setDiagramDetectionMode(s.diagramDetectionMode);
+    setDetectionEngine(s.detectionEngine);
+    setSnapToInk(s.snapToInk);
     setNoteLayoutFormat(s.noteLayoutFormat);
     setStylingOptions(s.stylingOptions);
     setSpeedPreset(s.speedPreset);
@@ -334,7 +342,7 @@ export default function App() {
     const record = serializeSession({
       id,
       createdAt: sessionCreatedAtRef.current ?? undefined,
-      settings: { conversionMode, diagramDetectionMode, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
+      settings: { conversionMode, diagramDetectionMode, detectionEngine, snapToInk, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
       originalFileName,
       originalFileBase64,
       thumbnail: sessionThumbnail,
@@ -479,17 +487,11 @@ export default function App() {
 
       const detectSinglePage = async (preview: PagePreview) => {
         try {
-          // Compress image for detection to optimize speed and precision
-          const compressed = await compressImage(
-            preview.imageBase64,
-            1600,
-            0.75
-          );
-          const imageBase64 = compressed.split(',')[1];
-
-          const detections = await autoDetectDiagrams(imageBase64, requestOptions);
-          newManualSelections[preview.pageNumber] = detections;
-          delete newWarnings[preview.pageNumber];
+          // Model detection (compressed internally) cross-checked with the page ink, or ink only
+          const { selections, warning } = await detectPageDiagrams(preview.imageBase64, detectionEngine, requestOptions);
+          newManualSelections[preview.pageNumber] = selections;
+          if (warning) newWarnings[preview.pageNumber] = warning;
+          else delete newWarnings[preview.pageNumber];
         } catch (err) {
           if (signal.aborted || isAbortError(err)) return; // stopped: leave this page untouched
           console.error(`Auto-detection failed for page ${preview.pageNumber}:`, err);
@@ -514,7 +516,7 @@ export default function App() {
       detectionWarningsRef.current = newWarnings;
       setDetectionWarnings(newWarnings);
 
-      const failedCount = activePreviews.filter(p => newWarnings[p.pageNumber]).length;
+      const failedCount = activePreviews.filter(p => newWarnings[p.pageNumber] && (newManualSelections[p.pageNumber] || []).length === 0).length;
       if (!signal.aborted && failedCount === activePreviews.length) {
         setError(`Auto-detection failed on every page: ${newWarnings[activePreviews[0].pageNumber]} You can select diagrams manually.`);
       }
@@ -757,6 +759,7 @@ export default function App() {
           speedPreset,
           selections,
           initialWarnings: pageWarnings,
+          snapToInk,
           requestOptions,
           onStream: (text) => setStreamingTexts(prev => ({ ...prev, [i]: text })),
           onPhase: setProcessingPhase
@@ -965,6 +968,23 @@ export default function App() {
     }
   };
 
+  // Review queue fix: move a figure's overlong alt text into the page text after the figure, keep a short alt
+  const handleMoveAltToNotes = (pageNumber: number, diagramId: string) => {
+    setResults(prev => prev.map(res => {
+      if (res.pageNumber !== pageNumber) return res;
+      const diagram = res.diagrams.find(d => d.id === diagramId);
+      if (!diagram || !diagram.alt) return res;
+      const diagrams = res.diagrams.map(d => d.id === diagramId ? { ...d, alt: shortenedAlt(d) } : d);
+      if (res.markdown === undefined) {
+        // Legacy HTML-only page: there is no Markdown to put the note in, so only shorten the alt
+        return { ...res, diagrams };
+      }
+      const markdown = insertNoteAfterFigure(res.markdown, parseDiagramIndex(diagramId), diagram.alt);
+      const htmlContent = buildPageHtml(markdown, conversionMode);
+      return { ...res, diagrams, markdown, htmlContent, accessibilityIssues: checkAccessibility(htmlContent) };
+    }));
+  };
+
   const handleDownload = (autoOpen = false, currentResults?: PageResult[]) => {
     // Only successfully converted pages are exported; failed/cancelled pages have no content
     const dataToUse = (currentResults || results).filter(r => r.status === 'ok');
@@ -1163,6 +1183,23 @@ export default function App() {
             />
           )}
 
+          {step === 'upload' && conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto' && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white/5 border border-white/10 rounded-2xl px-6 py-4">
+              <label htmlFor="detection-engine" className="text-[10px] font-black uppercase tracking-[0.2em] text-stone-400">
+                Diagram detection
+              </label>
+              <select
+                id="detection-engine"
+                value={detectionEngine}
+                onChange={(e) => setDetectionEngine(e.target.value as DetectionEngine)}
+                className="bg-black/40 border border-white/10 rounded-xl px-4 py-2 text-sm text-white focus:outline-none focus:border-emerald-500/50"
+              >
+                <option value="gemini-ink">Gemini + ink check (default)</option>
+                <option value="ink-only">Ink only (free, no API call)</option>
+              </select>
+            </div>
+          )}
+
           {step === 'upload' && (
             <RecentSessions
               sessions={recentSessions}
@@ -1261,19 +1298,18 @@ export default function App() {
                                 const controller = beginRun();
                                 setIsProcessing(true);
                                 try {
-                                  const compressed = await compressImage(
+                                  const { selections, warning } = await detectPageDiagrams(
                                     preview.imageBase64,
-                                    1600,
-                                    0.75
+                                    detectionEngine,
+                                    makeRequestOptions(controller.signal)
                                   );
-                                  const imageBase64 = compressed.split(',')[1];
-                                  const detections = await autoDetectDiagrams(imageBase64, makeRequestOptions(controller.signal));
                                   setManualSelections(prev => ({
                                     ...prev,
-                                    [preview.pageNumber]: detections
+                                    [preview.pageNumber]: selections
                                   }));
                                   const remaining = { ...detectionWarningsRef.current };
-                                  delete remaining[preview.pageNumber];
+                                  if (warning) remaining[preview.pageNumber] = warning;
+                                  else delete remaining[preview.pageNumber];
                                   detectionWarningsRef.current = remaining;
                                   setDetectionWarnings(remaining);
                                 } catch (err) {
@@ -1319,6 +1355,8 @@ export default function App() {
                             }));
                           }}
                           onError={(err) => setError(err)}
+                          snapToInk={snapToInk}
+                          onSnapToInkChange={setSnapToInk}
                         />
                       ) : (
                         <div className="relative aspect-[3/4] overflow-hidden rounded-2xl border border-white/10">
@@ -1525,6 +1563,9 @@ export default function App() {
                   </div>
                 );
               })()}
+
+              {/* Document-wide review queue (figures, alt text, illegible text, accessibility) */}
+              <ReviewQueue results={results} onMoveToNotes={handleMoveAltToNotes} />
 
               {/* Styling Options Toggle */}
               <div className="flex justify-end">

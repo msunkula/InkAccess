@@ -6,13 +6,17 @@
 
 /**
  * Whole-page diagram auto-detection: one model call plus pure post-processing
- * (micro-crop / thin-line filtering and proximity merging) that is unit tested.
+ * (micro-crop / thin-line filtering and proximity merging) that is unit tested,
+ * cross-checked with drawing regions found in the page ink (ink.ts / layout.ts).
  */
 
-import { generateContentWithRetry, type RequestOptions } from './gemini.ts';
-import { safeJsonParse } from './htmlCleanup.ts';
+import { generateContentWithRetry, isAbortError, type RequestOptions } from './gemini.ts';
+import { formatErrorMessage, safeJsonParse } from './htmlCleanup.ts';
 import { buildDetectionPrompt } from './prompts.ts';
-import type { ManualSelection } from './types.ts';
+import { compressImage, loadImageToCanvas, canvasImageData } from './images.ts';
+import { buildInkMap, type InkMap, type NormBox } from './ink.ts';
+import { extraDrawingBoxes } from './layout.ts';
+import type { DetectionEngine, ManualSelection } from './types.ts';
 
 /** Keeps plausible diagram boxes ([ymin, xmin, ymax, xmax], 0-1000) from raw model detections. */
 export const filterDetectionBoxes = (data: any[]): number[][] => {
@@ -74,10 +78,12 @@ export const mergeDetectionBoxes = (validBoxes: number[][]): number[][] => {
     return mergedBoxes;
 };
 
+const randomId = (): string => Math.random().toString(36).substr(2, 9);
+
 /** Turns merged boxes into selections with fresh random ids. */
 export const boxesToSelections = (mergedBoxes: number[][]): ManualSelection[] => {
     return mergedBoxes.map((box: number[]) => ({
-      id: Math.random().toString(36).substr(2, 9),
+      id: randomId(),
       bounds: {
         ymin: box[0],
         xmin: box[1],
@@ -87,6 +93,27 @@ export const boxesToSelections = (mergedBoxes: number[][]): ManualSelection[] =>
       points: []
     }));
 };
+
+/** Selections for drawing regions found in the ink (flagged `autoDetected`, so they get reviewed). */
+export const inkBoxesToSelections = (boxes: NormBox[]): ManualSelection[] =>
+  boxes.map(b => ({
+    id: randomId(),
+    bounds: { xmin: b.xmin, ymin: b.ymin, xmax: b.xmax, ymax: b.ymax },
+    points: [],
+    autoDetected: true,
+  }));
+
+/**
+ * Model selections plus the ink drawings the model missed (IoU < 0.1 with every model box),
+ * sorted top to bottom so `[[FIGURE n]]` numbering follows the page.
+ */
+export const mergeInkDetections = (modelSelections: ManualSelection[], ink: InkMap): ManualSelection[] => {
+  const extra = inkBoxesToSelections(extraDrawingBoxes(ink, modelSelections.map(s => s.bounds)));
+  return [...modelSelections, ...extra].sort((a, b) => a.bounds.ymin - b.bounds.ymin || a.bounds.xmin - b.bounds.xmin);
+};
+
+/** Only the ink detector (no API call). */
+export const inkOnlySelections = (ink: InkMap): ManualSelection[] => mergeInkDetections([], ink);
 
 export const autoDetectDiagrams = async (imageBase64: string, requestOptions: RequestOptions = {}): Promise<ManualSelection[]> => {
   const prompt = buildDetectionPrompt();
@@ -113,4 +140,62 @@ export const autoDetectDiagrams = async (imageBase64: string, requestOptions: Re
     console.error('Auto-detect error:', err);
     throw err;
   }
+};
+
+/** Ink map of a page image (data URL), or null when the image cannot be read. Browser only. */
+export const pageInkMap = async (imageDataUrl: string): Promise<InkMap | null> => {
+  try {
+    const canvas = await loadImageToCanvas(imageDataUrl);
+    const pixels = canvasImageData(canvas);
+    return pixels ? buildInkMap(pixels) : null;
+  } catch (err) {
+    console.warn('Could not analyse the page ink:', err);
+    return null;
+  }
+};
+
+export interface PageDetection {
+  selections: ManualSelection[];
+  /** Non-fatal problem worth showing (e.g. the model failed and only ink drawings were used). */
+  warning?: string;
+}
+
+/**
+ * Detect diagrams on one page image (data URL). Browser only.
+ * - 'gemini-ink': model boxes plus ink drawings the model missed; if the model call fails
+ *   (not by abort) the ink drawings are used alone, with a warning.
+ * - 'ink-only': ink drawings only, no API call.
+ * Throws when nothing could be detected at all (model failed and the ink is unreadable) or on abort.
+ */
+export const detectPageDiagrams = async (
+  imageDataUrl: string,
+  engine: DetectionEngine,
+  requestOptions: RequestOptions = {}
+): Promise<PageDetection> => {
+  if (engine === 'ink-only') {
+    const ink = await pageInkMap(imageDataUrl);
+    if (!ink) throw new Error('Could not read this page image for ink-based detection.');
+    return { selections: inkOnlySelections(ink) };
+  }
+
+  let modelSelections: ManualSelection[] | null = null;
+  let modelError: unknown = null;
+  try {
+    // Compress image for detection to optimize speed and precision
+    const compressed = await compressImage(imageDataUrl, 1600, 0.75);
+    modelSelections = await autoDetectDiagrams(compressed.split(',')[1], requestOptions);
+  } catch (err) {
+    if (isAbortError(err) || requestOptions.signal?.aborted) throw err;
+    modelError = err;
+  }
+
+  const ink = await pageInkMap(imageDataUrl);
+  if (modelSelections) {
+    return { selections: ink ? mergeInkDetections(modelSelections, ink) : modelSelections };
+  }
+  if (!ink) throw modelError;
+  return {
+    selections: inkOnlySelections(ink),
+    warning: `${formatErrorMessage(modelError, 'Diagram detection failed for this page.')} Drawings were located from the ink only; please check them.`,
+  };
 };

@@ -224,6 +224,13 @@ export const getTemplateCss = (options: StylingOptions) => `
         margin: 20px 0;
     }
 
+    /* Wrapped (floated) figures never spill out of their page */
+    .page-content::after {
+        content: '';
+        display: block;
+        clear: both;
+    }
+
     figure {
         margin: 20px 0;
         text-align: center;
@@ -241,6 +248,63 @@ export const getTemplateCss = (options: StylingOptions) => `
         margin-top: 10px;
         font-size: 0.9em;
         color: #6c757d;
+    }
+
+    /* Diagram figures cropped from the notes */
+    figure.diagram {
+        margin: 1.5em auto;
+        max-width: 100%;
+        box-sizing: border-box;
+        text-align: center;
+    }
+    figure.diagram.align-left { margin: 1.5em auto 1.5em 0; }
+    figure.diagram.align-right { margin: 1.5em 0 1.5em auto; }
+    figure.diagram.wrap.align-left { float: left; margin: 0.3em 1.5em 1em 0; }
+    figure.diagram.wrap.align-right { float: right; margin: 0.3em 0 1em 1.5em; }
+    figure.diagram img {
+        display: block;
+        width: auto;
+        max-width: 100%;
+        height: auto;
+        margin: 0 auto;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+    }
+    figure.diagram figcaption {
+        margin-top: 0.5em;
+        font-size: 0.9em;
+        color: #4a5568;
+        text-align: left;
+    }
+    figure.diagram .fig-title { display: block; font-weight: 600; color: #2d3748; }
+    figure.diagram .fig-caption { display: block; }
+    figure.diagram .fig-details { margin-top: 0.4em; }
+    figure.diagram .fig-details summary { cursor: pointer; font-weight: 600; color: #4a5568; }
+    figure.diagram .fig-desc { margin-top: 0.4em; line-height: 1.5; color: #2d3748; }
+
+    /* Figures drawn side by side in the notes */
+    .fig-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1rem;
+        align-items: flex-start;
+        margin: 1.5em 0;
+    }
+    .fig-row > figure.diagram {
+        flex: 1 1 0;
+        min-width: 0;
+        margin: 0;
+    }
+
+    @media (max-width: 640px) {
+        figure.diagram {
+            float: none !important;
+            width: 100% !important;
+            margin: 1.5em 0 !important;
+        }
+        .fig-row { display: block; }
+        .fig-row > figure.diagram { margin: 1em 0 !important; }
     }
 
     hr {
