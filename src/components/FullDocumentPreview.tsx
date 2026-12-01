@@ -14,6 +14,7 @@ import {
 import { cn } from '../lib/cn.ts';
 import { getTemplateCss } from '../lib/templateCss.ts';
 import { renderPageHtml } from '../lib/export.ts';
+import { installMathJax, typesetMath } from '../lib/mathjaxBrowser.ts';
 import type { StylingOptions, PageResult } from '../lib/types.ts';
 
 export const FullDocumentPreview = ({
@@ -33,30 +34,13 @@ export const FullDocumentPreview = ({
   const [layoutMode, setLayoutMode] = useState<'continuous' | 'paginated'>(initialLayout);
 
   useEffect(() => {
-    if (!window.MathJax) {
-      const script = document.createElement('script');
-      script.src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js";
-      script.async = true;
-      script.id = "mathjax-script";
-      window.MathJax = {
-        tex: {
-          inlineMath: [['\\(', '\\)']],
-          displayMath: [['\\[', '\\]']]
-        },
-        options: {
-          enableAssistiveMml: true
-        }
-      };
-      document.head.appendChild(script);
-    }
-
-    // @ts-ignore
-    if (window.MathJax && window.MathJax.typesetPromise) {
-      setTimeout(() => {
-        // @ts-ignore
-        window.MathJax.typesetPromise().catch((err) => console.error('MathJax error:', err));
-      }, 100);
-    }
+    // Bundled MathJax (no CDN); typesetting is serialized with the rest of the app
+    installMathJax();
+    const timer = setTimeout(() => {
+      if (!previewRef.current) return;
+      typesetMath([previewRef.current]).catch((err) => console.error('MathJax error:', err));
+    }, 100);
+    return () => clearTimeout(timer);
   }, [results, layoutMode]);
 
   // Construct continuous html content (diagram text is escaped, model HTML is sanitized)

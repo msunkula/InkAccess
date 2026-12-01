@@ -57,17 +57,26 @@ export const extractDocTitle = (firstPageHtml: string): string => {
   return firstLine.length > 100 ? firstLine.substring(0, 100) + '...' : firstLine;
 };
 
-/** Base filename without extension, from the user's custom name or the uploaded PDF name. */
+/** Base filename without extension, from the user's custom name or the uploaded file name (PDF or image). */
 export const deriveBaseFileName = (customFileName: string, originalFileName: string): string => {
   let baseFileName = customFileName.trim();
   if (baseFileName) {
     baseFileName = baseFileName.replace(/\.(html|pdf)$/i, '');
   } else {
-    const cleanOriginal = originalFileName.replace(/\.pdf$/i, '').trim();
+    const cleanOriginal = originalFileName.replace(/\.(pdf|png|jpe?g|webp|gif|bmp)$/i, '').trim();
     baseFileName = `Accessible_${cleanOriginal || 'Document'}`;
   }
   return baseFileName;
 };
+
+/**
+ * How math is delivered in the exported file:
+ * - 'script' (default): formulas stay as LaTeX and MathJax is loaded when the file is opened
+ *   (needs a network connection to the MathJax CDN);
+ * - 'prerendered': formulas are rendered to SVG at export time (via `renderMath`), so the
+ *   file contains no script at all and works fully offline.
+ */
+export type ExportMathMode = 'script' | 'prerendered';
 
 export interface ExportOptions {
   /** Successfully converted pages, in order. */
@@ -82,29 +91,13 @@ export interface ExportOptions {
   pdfFileName: string;
   /** Override the page sanitizer (tests); defaults to sanitizeHtml. */
   sanitize?: (html: string) => string;
+  /** Math delivery; 'prerendered' requires `renderMath`. */
+  math?: ExportMathMode;
+  /** Pre-renderer for 'prerendered' math (e.g. renderMathInFragment from mathRender.ts). */
+  renderMath?: (html: string) => { html: string; css: string };
 }
 
-/** The complete standalone, accessible HTML document. */
-export const buildExportHtml = (o: ExportOptions): string => {
-  const { conversionMode, stylingOptions, originalFileBase64, pdfFileName } = o;
-  const docTitle = escapeHtml(o.docTitle);
-
-  // Process pages HTML replacing diagram placeholders with actual edited base64 images, then sanitize
-  const processedPageHtmls = o.pages.map(res => ({
-    pageNumber: res.pageNumber,
-    html: renderPageHtml(res, conversionMode, { selfStyled: true, sanitize: o.sanitize }),
-    imageBase64: escapeAttr(res.imageBase64)
-  }));
-
-  const isContinuous = o.layout === 'continuous';
-
-  const fullHtml = `
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${docTitle} - Accessible Transcription</title>
+const MATHJAX_SCRIPTS = `
     <script>
         window.MathJax = {
             tex: {
@@ -116,7 +109,59 @@ export const buildExportHtml = (o: ExportOptions): string => {
             }
         };
     </script>
-    <script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js" crossorigin="anonymous"></script>`;
+
+const PDF_NAME_SCRIPT = `
+    <script>
+        // Ensure PDF download matches the exact HTML filename even if renamed locally
+        (function() {
+            try {
+                var path = window.location.pathname || '';
+                var fileName = path.substring(path.lastIndexOf('/') + 1);
+                if (fileName && fileName.indexOf('.html') !== -1) {
+                    var base = fileName.replace(/\\.html$/i, '');
+                    var pdfLink = document.getElementById('download-original-pdf-link');
+                    if (pdfLink && base) {
+                        pdfLink.setAttribute('download', base + '.pdf');
+                        pdfLink.setAttribute('title', 'Download Original PDF');
+                    }
+                }
+            } catch (e) {}
+        })();
+    </script>`;
+
+/** The complete standalone, accessible HTML document. */
+export const buildExportHtml = (o: ExportOptions): string => {
+  const { conversionMode, stylingOptions, originalFileBase64, pdfFileName } = o;
+  const docTitle = escapeHtml(o.docTitle);
+  const prerender = o.math === 'prerendered' && typeof o.renderMath === 'function';
+  let mathCss = '';
+
+  // Process pages HTML replacing diagram placeholders with actual edited base64 images, then sanitize
+  const processedPageHtmls = o.pages.map(res => {
+    let html = renderPageHtml(res, conversionMode, { selfStyled: true, sanitize: o.sanitize });
+    if (prerender) {
+      // Rendered after sanitizing: the SVG comes from MathJax, not from the model
+      const rendered = o.renderMath(html);
+      html = rendered.html;
+      if (rendered.css && !mathCss) mathCss = rendered.css;
+    }
+    return {
+      pageNumber: res.pageNumber,
+      html,
+      imageBase64: escapeAttr(res.imageBase64)
+    };
+  });
+
+  const isContinuous = o.layout === 'continuous';
+
+  const fullHtml = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>${docTitle} - Accessible Transcription</title>${prerender ? '' : MATHJAX_SCRIPTS}
     <style>
         ${getTemplateCss(stylingOptions)}
         ${isContinuous ? `
@@ -128,6 +173,7 @@ export const buildExportHtml = (o: ExportOptions): string => {
             margin-bottom: 0.6em;
         }
         ` : ''}
+        ${mathCss ? mathCss.replace(/<\/style/gi, '<\\/style') : ''}
     </style>
 </head>
 <body>
@@ -195,24 +241,7 @@ export const buildExportHtml = (o: ExportOptions): string => {
             `).join('')}
             `}
         </main>
-    </div>
-    <script>
-        // Ensure PDF download matches the exact HTML filename even if renamed locally
-        (function() {
-            try {
-                var path = window.location.pathname || '';
-                var fileName = path.substring(path.lastIndexOf('/') + 1);
-                if (fileName && fileName.indexOf('.html') !== -1) {
-                    var base = fileName.replace(/\\.html$/i, '');
-                    var pdfLink = document.getElementById('download-original-pdf-link');
-                    if (pdfLink && base) {
-                        pdfLink.setAttribute('download', base + '.pdf');
-                        pdfLink.setAttribute('title', 'Download Original PDF');
-                    }
-                }
-            } catch (e) {}
-        })();
-    </script>
+    </div>${prerender ? '' : PDF_NAME_SCRIPT}
 </body>
 </html>
     `.trim();

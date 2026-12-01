@@ -19,8 +19,10 @@ import {
   Columns,
   Cpu,
   Zap,
+  Sun,
 } from 'lucide-react';
 import { cn } from '../lib/cn.ts';
+import { UPLOAD_ACCEPT } from '../lib/inputFiles.ts';
 import type { ConversionMode, DetectionMode, LayoutFormat, SpeedPreset, CustomizeSubMode } from '../lib/types.ts';
 
 type SetState<T> = React.Dispatch<React.SetStateAction<T>>;
@@ -39,10 +41,14 @@ export interface UploadStepProps {
   speedPreset: SpeedPreset;
   setSpeedPreset: SetState<SpeedPreset>;
   setShowDocumentation: SetState<boolean>;
-  processFile: (file: File) => Promise<void>;
+  /** One PDF, or one or more images (one page per image). */
+  processFiles: (files: File[]) => Promise<void>;
+  /** Clean up lighting / contrast of uploaded photos before conversion. */
+  cleanupImages?: boolean;
+  setCleanupImages?: (value: boolean) => void;
 }
 
-/** Upload screen: conversion mode, model / speed settings and the PDF drop zone. */
+/** Upload screen: conversion mode, model / speed settings and the PDF / image drop zone. */
 export const UploadStep = ({
   conversionMode,
   setConversionMode,
@@ -57,7 +63,9 @@ export const UploadStep = ({
   speedPreset,
   setSpeedPreset,
   setShowDocumentation,
-  processFile
+  processFiles,
+  cleanupImages,
+  setCleanupImages
 }: UploadStepProps) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -248,7 +256,7 @@ export const UploadStep = ({
                         </div>
                         <span className="text-[10px] font-bold text-indigo-400 uppercase tracking-wider">Balanced Precision</span>
                         <p className="text-[10px] text-stone-400 mt-1 leading-snug">
-                          Enhanced vision & multimodal reasoning for intricate handwriting.
+                          Enhanced vision &amp; multimodal reasoning for intricate handwriting.
                         </p>
                       </button>
 
@@ -268,7 +276,7 @@ export const UploadStep = ({
                         </div>
                         <span className="text-[10px] font-bold text-purple-400 uppercase tracking-wider">In-Depth Reasoning</span>
                         <p className="text-[10px] text-stone-400 mt-1 leading-snug">
-                          Complex mathematical proofs, dense STEM notation & layout.
+                          Complex mathematical proofs, dense STEM notation &amp; layout.
                         </p>
                       </button>
                     </div>
@@ -347,22 +355,22 @@ export const UploadStep = ({
                   className="text-emerald-400 hover:text-emerald-300 text-xs font-black uppercase tracking-widest flex items-center gap-2 transition-colors mt-1"
                 >
                   <HelpCircle className="w-3.5 h-3.5" />
-                  How it works & Best Practices
+                  How it works &amp; Best Practices
                 </button>
               </div>
 
               <div
                 role="button"
                 tabIndex={0}
-                aria-label="Upload PDF lecture notes"
+                aria-label="Upload a PDF or images of lecture notes"
                 aria-describedby="upload-desc"
                 onClick={() => fileInputRef.current?.click()}
                 onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click(); }}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
-                  const file = e.dataTransfer.files[0];
-                  if (file) processFile(file);
+                  const files = Array.from(e.dataTransfer.files || []) as File[];
+                  if (files.length > 0) processFiles(files);
                 }}
                 className="group relative border-2 border-dashed border-white/10 hover:border-emerald-500/50 bg-white/5 rounded-[40px] p-16 flex flex-col items-center justify-center cursor-pointer transition-all hover:bg-white/[0.07]"
               >
@@ -370,21 +378,36 @@ export const UploadStep = ({
                   type="file"
                   ref={fileInputRef}
                   className="hidden"
-                  accept=".pdf"
+                  accept={UPLOAD_ACCEPT}
+                  multiple
                   aria-hidden="true"
                   onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) processFile(file);
+                    const files = Array.from(e.target.files || []) as File[];
+                    // Allow choosing the same file(s) again later
+                    e.target.value = '';
+                    if (files.length > 0) processFiles(files);
                   }}
                 />
                 <div className="w-24 h-24 bg-white/5 rounded-full flex items-center justify-center mb-8 group-hover:scale-110 transition-transform duration-500 border border-white/10">
                   <FileUp className="w-10 h-10 text-emerald-500" />
                 </div>
-                <h3 className="text-2xl font-bold mb-2">Drop/Upload pdf here</h3>
+                <h3 className="text-2xl font-bold mb-2">Drop/Upload pdf or images here</h3>
                 <p id="upload-desc" className="text-stone-500 text-center text-sm font-medium">
-                  Max 20 pages for best results.
+                  One PDF, or photos / scans (PNG, JPEG, WebP, GIF, BMP), one page per image. Max 20 pages for best results.
                 </p>
               </div>
+              {setCleanupImages && (
+                <label className="flex items-center justify-center gap-3 text-xs text-stone-400 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(cleanupImages)}
+                    onChange={(e) => setCleanupImages(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-500"
+                  />
+                  <Sun className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                  <span>Clean up lighting and contrast of uploaded photos (no AI, runs in your browser)</span>
+                </label>
+              )}
               <p className="text-stone-400 text-xl leading-relaxed font-medium text-center max-w-2xl mx-auto">
                 Transform your handwritten lectures into semantic, WCAG-compliant HTML with MathJax precision.
               </p>

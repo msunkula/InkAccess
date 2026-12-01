@@ -5,6 +5,8 @@
  */
 
 import * as pdfjsLib from 'pdfjs-dist';
+// Bundled worker (served by Vite from node_modules), so no CDN is ever needed
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { useState, useRef, useEffect } from 'react';
 import {
   Upload,
@@ -30,19 +32,40 @@ import {
   Clock,
   Square,
   Save,
+  RotateCw,
+  Sun,
+  FileDown,
+  ClipboardCopy,
 } from 'lucide-react';
 import { cn } from './lib/cn.ts';
 import { abortableDelay, generateContentWithRetry, isAbortError, setDefaultModel, type RequestOptions } from './lib/gemini.ts';
 import { isLooping, trimRepetition } from './lib/repetition.ts';
 import { formatErrorMessage, safeJsonParse } from './lib/htmlCleanup.ts';
-import { compressImage } from './lib/images.ts';
+import { compressImage, imageFileToPage, rotatePageImage, cleanupPageImage } from './lib/images.ts';
+import { installMathJax, typesetMath } from './lib/mathjaxBrowser.ts';
+import { mathErrorMessages, sameCounts } from './lib/mathErrors.ts';
+import { planUpload, uploadDisplayName } from './lib/inputFiles.ts';
+import {
+  applySnapshot,
+  canRedo,
+  canUndo,
+  pushHistory,
+  redoHistory,
+  snapshotOf,
+  undoHistory,
+  type PageHistory,
+} from './lib/history.ts';
+import { buildMarkdownExport, type ExportFile } from './lib/exportMarkdown.ts';
+import { buildLatexExport } from './lib/exportLatex.ts';
+import { buildLmsSnippet } from './lib/exportLms.ts';
+import { buildZip, dataUrlToBytes, utf8, type ZipEntry } from './lib/zip.ts';
 import { buildApplyChangesPrompt } from './lib/prompts.ts';
 import { buildPageHtml, cleanModelMarkdown, restoreMissingFigures } from './lib/markdown.ts';
 import { parseDiagramIndex } from './lib/diagrams.ts';
 import { checkAccessibility } from './lib/accessibility.ts';
 import { detectPageDiagrams } from './lib/detection.ts';
 import { insertNoteAfterFigure, shortenedAlt } from './lib/review.ts';
-import { extractDocTitle, deriveBaseFileName, buildExportHtml } from './lib/export.ts';
+import { extractDocTitle, deriveBaseFileName, buildExportHtml, type ExportMathMode } from './lib/export.ts';
 import { convertPage } from './lib/pipeline.ts';
 import type { StylingOptions, ManualSelection, PagePreview, PageResult, DetectionEngine } from './lib/types.ts';
 import {
@@ -77,14 +100,11 @@ declare global {
   }
 }
 
-// Initialize PDF.js worker using public static asset with CDN fallback
+// Initialize PDF.js worker from the bundled asset (works offline, no CDN fallback)
 if (typeof window !== 'undefined') {
-  try {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
-  } catch (e) {
-    console.error('Failed to set PDF.js worker path:', e);
-    pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
-  }
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+  // Bundled MathJax (no CDN); also provides window.MathJax.typesetPromise for components
+  installMathJax();
 }
 
 // Abortable pause; resolves normally when no signal is given.
@@ -152,6 +172,16 @@ export default function App() {
   // One AbortController per run (conversion, auto-detect, apply-changes)
   const runControllerRef = useRef<AbortController | null>(null);
   const resultsRef = useRef<PageResult[]>([]);
+  // Per-page undo / redo history (not autosaved; reset on a new document)
+  const historyRef = useRef<Record<number, PageHistory>>({});
+  // Formulas MathJax could not parse, per page (fed to the review queue)
+  const [mathErrorCounts, setMathErrorCounts] = useState<Record<number, number>>({});
+  // Image uploads: optional lighting / contrast cleanup
+  const [cleanupImages, setCleanupImages] = useState(false);
+  // Export: 'script' loads MathJax when the file is opened; 'prerendered' embeds SVG math (offline, no script)
+  const [exportMath, setExportMath] = useState<ExportMathMode>('script');
+  const mathRendererRef = useRef<((html: string) => { html: string; css: string; errors: number }) | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   // Autosaved session (IndexedDB) / project files
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -169,6 +199,69 @@ export default function App() {
   useEffect(() => {
     resultsRef.current = results;
   }, [results]);
+
+  /** Remembers a finished page's current version so the next change can be undone. */
+  const recordHistory = (before: PageResult | undefined) => {
+    if (!before || before.status !== 'ok') return;
+    historyRef.current = {
+      ...historyRef.current,
+      [before.pageNumber]: pushHistory(historyRef.current[before.pageNumber], snapshotOf(before)),
+    };
+  };
+
+  /**
+   * setResults for user edits (manual edit, AI change, alt text move): every page whose
+   * content changed gets its previous version pushed onto its undo history.
+   */
+  const commitResults = (update: PageResult[] | ((prev: PageResult[]) => PageResult[])) => {
+    const prev = resultsRef.current;
+    const next = typeof update === 'function' ? update(prev) : update;
+    const prevByPage = new Map<number, PageResult>(prev.map(r => [r.pageNumber, r] as const));
+    for (const page of next) {
+      const before = prevByPage.get(page.pageNumber);
+      if (before && before !== page && (
+        before.markdown !== page.markdown || before.htmlContent !== page.htmlContent || before.diagrams !== page.diagrams
+      )) {
+        recordHistory(before);
+      }
+    }
+    resultsRef.current = next;
+    setResults(next);
+  };
+
+  const handleUndoPage = (pageNumber: number) => {
+    const current = resultsRef.current.find(r => r.pageNumber === pageNumber);
+    if (!current) return;
+    const move = undoHistory(historyRef.current[pageNumber], snapshotOf(current));
+    if (!move) return;
+    historyRef.current = { ...historyRef.current, [pageNumber]: move.history };
+    const next = resultsRef.current.map(r => (r.pageNumber === pageNumber ? applySnapshot(r, move.snapshot) : r));
+    resultsRef.current = next;
+    setResults(next);
+  };
+
+  const handleRedoPage = (pageNumber: number) => {
+    const current = resultsRef.current.find(r => r.pageNumber === pageNumber);
+    if (!current) return;
+    const move = redoHistory(historyRef.current[pageNumber], snapshotOf(current));
+    if (!move) return;
+    historyRef.current = { ...historyRef.current, [pageNumber]: move.history };
+    const next = resultsRef.current.map(r => (r.pageNumber === pageNumber ? applySnapshot(r, move.snapshot) : r));
+    resultsRef.current = next;
+    setResults(next);
+  };
+
+  // The offline math renderer is large: load it only once the option is switched on
+  useEffect(() => {
+    if (exportMath !== 'prerendered' || mathRendererRef.current) return;
+    import('./lib/mathRender.ts')
+      .then((mod) => { mathRendererRef.current = mod.renderMathInFragment; })
+      .catch((err) => {
+        console.error('Could not load the offline math renderer:', err);
+        setExportMath('script');
+        setError('Offline math rendering is not available, so exports will load MathJax when opened.');
+      });
+  }, [exportMath]);
 
   const refreshRecentSessions = async () => {
     if (!isStorageAvailable()) return;
@@ -283,6 +376,8 @@ export default function App() {
     const restored = restoredStatus(record.results, record.previews, Boolean(record.inProgress));
     resultsRef.current = restored;
     setResults(restored);
+    historyRef.current = {};
+    setMathErrorCounts({});
     setStreamingTexts({});
     setProgress({ current: 0, total: 0 });
     setIsProcessing(false);
@@ -453,13 +548,13 @@ export default function App() {
   }, []);
 
   const renderMathInModal = () => {
-    // @ts-ignore
-    if (window.MathJax && window.MathJax.typesetPromise && modalPreviewRef.current) {
+    if (modalPreviewRef.current) {
       setIsTypesetting(true);
-      // @ts-ignore
-      window.MathJax.typesetPromise([modalPreviewRef.current]).finally(() => {
-        setIsTypesetting(false);
-      });
+      typesetMath([modalPreviewRef.current])
+        .catch((err) => console.warn('MathJax typesetting failed:', err))
+        .finally(() => {
+          setIsTypesetting(false);
+        });
     }
   };
 
@@ -539,70 +634,60 @@ export default function App() {
     return () => window.removeEventListener('error', handleError);
   }, []);
 
-  // Load MathJax for the preview
+  // MathJax is bundled (mathjax-full): make sure the shim is installed, no script is loaded
   useEffect(() => {
-    // Set configuration BEFORE loading the script
-    if (!window.MathJax || !window.MathJax.version) {
-      window.MathJax = {
-        tex: {
-          inlineMath: [['\\(', '\\)']],
-          displayMath: [['\\[', '\\]']]
-        },
-        options: {
-          enableAssistiveMml: true
-        },
-        startup: {
-          typeset: false // We'll handle typeset manually
-        }
-      };
-    }
-
-    const scriptId = 'mathjax-script';
-    if (!document.getElementById(scriptId)) {
-      const script = document.createElement('script');
-      script.id = scriptId;
-      script.src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js";
-      script.async = true;
-      script.crossOrigin = "anonymous";
-      document.head.appendChild(script);
-    }
-
-    return () => {
-      // We generally don't want to remove MathJax once loaded as it's a heavy library
-      // and removing it might leave the window object in a broken state
-    };
+    installMathJax();
   }, []);
 
-  // Re-typeset MathJax when results or viewMode changes
+  // Re-typeset MathJax when results or viewMode changes, then count formulas that failed to parse
   useEffect(() => {
-    if (results.length > 0 && viewMode === 'preview') {
-      // @ts-ignore
-      if (window.MathJax && window.MathJax.typesetPromise) {
-        setIsTypesetting(true);
-        // @ts-ignore
-        window.MathJax.typesetPromise().finally(() => {
-          setIsTypesetting(false);
+    if (results.length === 0 || viewMode !== 'preview') return;
+    let cancelled = false;
+    setIsTypesetting(true);
+    typesetMath()
+      .catch((err) => console.warn('MathJax typesetting failed:', err))
+      .finally(() => {
+        setIsTypesetting(false);
+        if (cancelled) return;
+        const counts: Record<number, number> = {};
+        document.querySelectorAll<HTMLElement>('[id^="page-card-"]').forEach((card) => {
+          const page = Number(card.id.slice('page-card-'.length));
+          if (!Number.isFinite(page)) return;
+          // One count per formula (the assistive MathML copy is inside the same container)
+          counts[page] = Array.from(card.querySelectorAll('mjx-container'))
+            .filter((c) => c.querySelector('[data-mml-node="merror"], mjx-merror, merror'))
+            .length;
         });
-      }
-    }
+        setMathErrorCounts((prev) => (sameCounts(prev, counts) ? prev : counts));
+      });
+    return () => { cancelled = true; };
   }, [results, viewMode]);
 
-  const processFile = async (file: File) => {
-    if (file.type !== 'application/pdf') {
-      setError('Please upload a PDF file.');
+  // One PDF, or one or more images (one page per image, sorted by file name)
+  const processFiles = async (files: File[]) => {
+    const plan = planUpload(files);
+    if (plan.error || !plan.kind || plan.files.length === 0) {
+      setError(plan.error ?? 'Please upload a PDF or images.');
       return;
     }
+    const isImageUpload = plan.kind === 'image';
+    const file = plan.files[0];
+    const rejectedNote = plan.rejected.length > 0
+      ? `Skipped ${plan.rejected.map(r => `${r.file.name} (${r.reason.toLowerCase()})`).join(', ')}.`
+      : null;
 
     setIsProcessing(true);
     setStep('processing');
     setProcessingPhase('reading');
-    setError(null);
+    setError(rejectedNote);
     setResults([]);
     setManualSelections({});
+    historyRef.current = {};
+    setMathErrorCounts({});
     detectionWarningsRef.current = {};
     setDetectionWarnings({});
-    setOriginalFileName(file.name);
-    setOriginalFile(file);
+    setOriginalFileName(isImageUpload ? uploadDisplayName(plan.files) : file.name);
+    setOriginalFile(isImageUpload ? null : file);
     setOriginalFileBase64(null);
     // Old pages must not be autosaved under the new session id
     setPreviews([]);
@@ -611,45 +696,67 @@ export default function App() {
     setSessionThumbnail(null);
     setSessionId(createSessionId());
 
-    // Store original file as base64 for embedding in the final HTML
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const base64 = e.target?.result as string;
-      setOriginalFileBase64(base64);
-    };
-    reader.readAsDataURL(file);
-
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      let pdf;
-      try {
-        pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-      } catch (workerErr) {
-        console.warn('Primary PDF worker initialization failed, attempting fallback worker:', workerErr);
-        pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
-        pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-      }
-      const totalPages = pdf.numPages;
-      setProgress({ current: 0, total: totalPages });
-
       const pagePreviews: PagePreview[] = [];
-      for (let i = 1; i <= totalPages; i++) {
-        const page = await pdf.getPage(i);
-        const viewport = page.getViewport({ scale: 2.0 });
-        const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
-        canvas.height = viewport.height;
-        canvas.width = viewport.width;
-        // @ts-ignore - pdfjs-dist types can be tricky between versions
-        await page.render({ canvasContext: context!, viewport }).promise;
+      if (isImageUpload) {
+        // Images: no original PDF to embed; each image becomes one page
+        const totalPages = plan.files.length;
+        const unreadable: string[] = [];
+        setProgress({ current: 0, total: totalPages });
+        for (let i = 0; i < totalPages; i++) {
+          try {
+            let pageImage = await imageFileToPage(plan.files[i]);
+            if (cleanupImages) pageImage = await cleanupPageImage(pageImage.imageBase64);
+            pagePreviews.push({
+              pageNumber: pagePreviews.length + 1,
+              imageBase64: pageImage.imageBase64,
+              width: pageImage.width,
+              height: pageImage.height
+            });
+          } catch (imgErr) {
+            console.error(`Could not read image ${plan.files[i].name}:`, imgErr);
+            unreadable.push(plan.files[i].name);
+          }
+          setProgress({ current: i + 1, total: totalPages });
+        }
+        if (pagePreviews.length === 0) {
+          throw new Error('None of the selected images could be read.');
+        }
+        if (unreadable.length > 0) {
+          setError([rejectedNote, `Could not read ${unreadable.join(', ')}.`].filter(Boolean).join(' '));
+        }
+      } else {
+        // Store original file as base64 for embedding in the final HTML
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const base64 = e.target?.result as string;
+          setOriginalFileBase64(base64);
+        };
+        reader.readAsDataURL(file);
 
-        pagePreviews.push({
-          pageNumber: i,
-          imageBase64: canvas.toDataURL('image/png'),
-          width: viewport.width,
-          height: viewport.height
-        });
-        setProgress({ current: i, total: totalPages });
+        const arrayBuffer = await file.arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+        const totalPages = pdf.numPages;
+        setProgress({ current: 0, total: totalPages });
+
+        for (let i = 1; i <= totalPages; i++) {
+          const page = await pdf.getPage(i);
+          const viewport = page.getViewport({ scale: 2.0 });
+          const canvas = document.createElement('canvas');
+          const context = canvas.getContext('2d');
+          canvas.height = viewport.height;
+          canvas.width = viewport.width;
+          // @ts-ignore - pdfjs-dist types can be tricky between versions
+          await page.render({ canvasContext: context!, viewport }).promise;
+
+          pagePreviews.push({
+            pageNumber: i,
+            imageBase64: canvas.toDataURL('image/png'),
+            width: viewport.width,
+            height: viewport.height
+          });
+          setProgress({ current: i, total: totalPages });
+        }
       }
 
       setPreviews(pagePreviews);
@@ -660,7 +767,10 @@ export default function App() {
           .catch(() => { /* the list falls back to an icon */ });
       }
 
-      if (conversionMode === 'inline-diagrams') {
+      if (isImageUpload) {
+        // Photos often need rotating / cleaning first: always review the pages before converting
+        setStep('select');
+      } else if (conversionMode === 'inline-diagrams') {
         if (diagramDetectionMode === 'auto') {
           try {
             const selections = await handleAutoDetectAll(pagePreviews);
@@ -683,9 +793,44 @@ export default function App() {
       }
     } catch (err) {
       console.error(err);
-      setError('An error occurred while reading the PDF. Please try again.');
+      setError(isImageUpload
+        ? formatErrorMessage(err, 'An error occurred while reading the images. Please try again.')
+        : 'An error occurred while reading the PDF. Please try again.');
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  // Review step: rotate a page 90° clockwise. Its selections are cleared (coordinates no longer match).
+  const handleRotatePreview = async (pageNumber: number) => {
+    const preview = previews.find(p => p.pageNumber === pageNumber);
+    if (!preview) return;
+    try {
+      const rotated = await rotatePageImage(preview.imageBase64, 90);
+      setPreviews(prev => prev.map(p => p.pageNumber === pageNumber
+        ? { ...p, imageBase64: rotated.imageBase64, width: rotated.width, height: rotated.height }
+        : p));
+      setManualSelections(prev => {
+        const next = { ...prev };
+        delete next[pageNumber];
+        return next;
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, 'This page could not be rotated.'));
+    }
+  };
+
+  // Review step: flatten uneven lighting and boost contrast (local, no AI)
+  const handleCleanupPreview = async (pageNumber: number) => {
+    const preview = previews.find(p => p.pageNumber === pageNumber);
+    if (!preview) return;
+    try {
+      const cleaned = await cleanupPageImage(preview.imageBase64);
+      setPreviews(prev => prev.map(p => p.pageNumber === pageNumber
+        ? { ...p, imageBase64: cleaned.imageBase64, width: cleaned.width, height: cleaned.height }
+        : p));
+    } catch (err) {
+      setError(formatErrorMessage(err, 'This page could not be cleaned up.'));
     }
   };
 
@@ -765,6 +910,8 @@ export default function App() {
           onPhase: setProcessingPhase
         });
 
+        // Re-converting a finished page: keep the previous version for undo
+        if (onlyPages && result.status === 'ok') recordHistory(previousByPage.get(i));
         // 2. Streaming Results (Incremental UI)
         upsertResult(result);
         settledPages.add(i);
@@ -957,8 +1104,8 @@ export default function App() {
       console.error(err);
       setError(formatErrorMessage(err, 'An error occurred while applying changes. Please try again.'));
     } finally {
-      // Keep every page that finished, even when stopped or partly failed
-      setResults(updatedResults);
+      // Keep every page that finished, even when stopped or partly failed (undoable per page)
+      commitResults(updatedResults);
       if (failures.length > 0) {
         const pages = failures.map(f => f.pageNumber).join(', ');
         setError(`The change could not be applied to page${failures.length === 1 ? '' : 's'} ${pages}; the previous version was kept. ${failures[0].message}`);
@@ -970,7 +1117,7 @@ export default function App() {
 
   // Review queue fix: move a figure's overlong alt text into the page text after the figure, keep a short alt
   const handleMoveAltToNotes = (pageNumber: number, diagramId: string) => {
-    setResults(prev => prev.map(res => {
+    commitResults(prev => prev.map(res => {
       if (res.pageNumber !== pageNumber) return res;
       const diagram = res.diagrams.find(d => d.id === diagramId);
       if (!diagram || !diagram.alt) return res;
@@ -1000,6 +1147,13 @@ export default function App() {
     const htmlFileName = `${baseFileName}.html`;
     const pdfFileName = `${baseFileName}.pdf`;
 
+    // Offline mode: math is rendered to SVG now, so the file needs no script (renderer preloaded by an effect)
+    const renderMath = exportMath === 'prerendered' ? mathRendererRef.current : null;
+    if (exportMath === 'prerendered' && !renderMath) {
+      setExportNotice('The offline math renderer is still loading. Please try again in a moment.');
+      return;
+    }
+
     // Diagram placeholders are replaced with the edited images and model HTML is sanitized inside the builder
     const fullHtml = buildExportHtml({
       pages: dataToUse,
@@ -1008,7 +1162,9 @@ export default function App() {
       layout: noteLayoutFormat,
       stylingOptions,
       originalFileBase64,
-      pdfFileName
+      pdfFileName,
+      math: renderMath ? 'prerendered' : 'script',
+      renderMath: renderMath ?? undefined
     });
 
     const blob = new Blob([fullHtml], { type: 'text/html' });
@@ -1025,6 +1181,97 @@ export default function App() {
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
     }
+  };
+
+  // ---- Other export formats (built from each page's Markdown) ----
+
+  const exportablePages = () => results.filter(r => r.status === 'ok');
+
+  const downloadBlob = (blob: Blob, fileName: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  /** ZIP with the main document plus its figure files. */
+  const zipWithFigures = (mainName: string, mainText: string, files: ExportFile[]): Blob => {
+    const entries: ZipEntry[] = [{ name: mainName, data: utf8(mainText) }];
+    for (const f of files) {
+      const bytes = dataUrlToBytes(f.dataUrl);
+      if (bytes) entries.push({ name: f.path, data: bytes });
+    }
+    const zip = buildZip(entries);
+    return new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' });
+  };
+
+  const handleDownloadMarkdown = (bundle: boolean) => {
+    const pages = exportablePages();
+    if (pages.length === 0) return;
+    const docTitle = extractDocTitle(pages[0].htmlContent);
+    const baseName = deriveBaseFileName(customFileName, originalFileName);
+    const { markdown, files } = buildMarkdownExport({ pages, docTitle, conversionMode, figures: bundle ? 'files' : 'data-uri' });
+    if (bundle && files.length > 0) {
+      downloadBlob(zipWithFigures(`${baseName}.md`, markdown, files), `${baseName}.zip`);
+    } else {
+      downloadBlob(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }), `${baseName}.md`);
+    }
+    setExportNotice(null);
+  };
+
+  const handleDownloadLatex = () => {
+    const pages = exportablePages();
+    if (pages.length === 0) return;
+    const docTitle = extractDocTitle(pages[0].htmlContent);
+    const baseName = deriveBaseFileName(customFileName, originalFileName);
+    const { tex, files } = buildLatexExport({ pages, docTitle, conversionMode });
+    if (files.length > 0) {
+      downloadBlob(zipWithFigures(`${baseName}.tex`, tex, files), `${baseName}_latex.zip`);
+    } else {
+      downloadBlob(new Blob([tex], { type: 'application/x-tex;charset=utf-8' }), `${baseName}.tex`);
+    }
+    setExportNotice(null);
+  };
+
+  /** Body-only HTML with inline styles for Canvas / other LMS editors (null when nothing to export). */
+  const buildLmsHtml = (): string | null => {
+    const pages = exportablePages();
+    if (pages.length === 0) return null;
+    const renderMath = exportMath === 'prerendered' ? mathRendererRef.current : null;
+    if (exportMath === 'prerendered' && !renderMath) {
+      setExportNotice('The offline math renderer is still loading. Please try again in a moment.');
+      return null;
+    }
+    return buildLmsSnippet({
+      pages,
+      docTitle: extractDocTitle(pages[0].htmlContent),
+      conversionMode,
+      stylingOptions,
+      renderMath: renderMath ?? undefined,
+    });
+  };
+
+  const handleCopyLms = async () => {
+    const html = buildLmsHtml();
+    if (!html) return;
+    try {
+      await navigator.clipboard.writeText(html);
+      setExportNotice('LMS HTML copied. Paste it into the HTML editor of your LMS page.');
+    } catch (err) {
+      setError(formatErrorMessage(err, 'Could not copy to the clipboard. Use "LMS HTML file" instead.'));
+    }
+  };
+
+  const handleDownloadLms = () => {
+    const html = buildLmsHtml();
+    if (!html) return;
+    const baseName = deriveBaseFileName(customFileName, originalFileName);
+    downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), `${baseName}_lms.html`);
+    setExportNotice(null);
   };
 
   return (
@@ -1099,6 +1346,8 @@ export default function App() {
                     setIsProcessing(false);
                     setProgress({ current: 0, total: 0 });
                     setCustomFileName('');
+                    historyRef.current = {};
+                    setMathErrorCounts({});
                     // Start fresh: the finished session stays in Recent Sessions
                     setSessionId(null);
                     setSessionThumbnail(null);
@@ -1179,7 +1428,9 @@ export default function App() {
               speedPreset={speedPreset}
               setSpeedPreset={setSpeedPreset}
               setShowDocumentation={setShowDocumentation}
-              processFile={processFile}
+              processFiles={processFiles}
+              cleanupImages={cleanupImages}
+              setCleanupImages={setCleanupImages}
             />
           )}
 
@@ -1292,6 +1543,28 @@ export default function App() {
                       <div className="flex items-center justify-between">
                         <h3 className="text-xl font-bold">Page {preview.pageNumber}</h3>
                         <div className="flex items-center gap-4">
+                          <button
+                            type="button"
+                            onClick={() => { void handleRotatePreview(preview.pageNumber); }}
+                            disabled={isProcessing}
+                            title="Rotate 90° clockwise (clears this page's selections)"
+                            aria-label={`Rotate page ${preview.pageNumber} 90 degrees clockwise`}
+                            className="flex items-center gap-2 px-4 py-1.5 bg-white/5 hover:bg-white/10 text-xs font-bold uppercase tracking-widest rounded-lg border border-white/10 transition-all disabled:opacity-50"
+                          >
+                            <RotateCw className="w-3 h-3" aria-hidden="true" />
+                            Rotate
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { void handleCleanupPreview(preview.pageNumber); }}
+                            disabled={isProcessing}
+                            title="Even out lighting and boost contrast (local, no AI)"
+                            aria-label={`Clean up lighting on page ${preview.pageNumber}`}
+                            className="flex items-center gap-2 px-4 py-1.5 bg-white/5 hover:bg-white/10 text-xs font-bold uppercase tracking-widest rounded-lg border border-white/10 transition-all disabled:opacity-50"
+                          >
+                            <Sun className="w-3 h-3" aria-hidden="true" />
+                            Clean up
+                          </button>
                           {conversionMode === 'inline-diagrams' && diagramDetectionMode === 'auto' && (
                             <button
                               onClick={async () => {
@@ -1565,7 +1838,7 @@ export default function App() {
               })()}
 
               {/* Document-wide review queue (figures, alt text, illegible text, accessibility) */}
-              <ReviewQueue results={results} onMoveToNotes={handleMoveAltToNotes} />
+              <ReviewQueue results={results} onMoveToNotes={handleMoveAltToNotes} mathErrors={mathErrorMessages(mathErrorCounts)} />
 
               {/* Styling Options Toggle */}
               <div className="flex justify-end">
@@ -1635,7 +1908,70 @@ export default function App() {
                     </button>
                   </div>
                   <p className="text-[10px] text-stone-400 font-medium">
-                    Exports <span className="font-mono text-emerald-400">{customFileName.trim() ? (customFileName.replace(/\.(html|pdf)$/i, '') + '.html') : `Accessible_${originalFileName.replace('.pdf', '')}.html`}</span> with embedded original PDF link <span className="font-mono text-indigo-400">{customFileName.trim() ? (customFileName.replace(/\.(html|pdf)$/i, '') + '.pdf') : `Accessible_${originalFileName.replace('.pdf', '')}.pdf`}</span>
+                    Exports <span className="font-mono text-emerald-400">{deriveBaseFileName(customFileName, originalFileName)}.html</span>
+                    {originalFileBase64 && (
+                      <> with embedded original PDF link <span className="font-mono text-indigo-400">{deriveBaseFileName(customFileName, originalFileName)}.pdf</span></>
+                    )}
+                  </p>
+                  <label className="flex items-start gap-2 text-xs text-stone-300 cursor-pointer select-none max-w-md">
+                    <input
+                      type="checkbox"
+                      checked={exportMath === 'prerendered'}
+                      onChange={(e) => setExportMath(e.target.checked ? 'prerendered' : 'script')}
+                      className="mt-0.5 w-4 h-4 accent-emerald-500"
+                    />
+                    <span>
+                      <span className="font-bold">Offline (pre-rendered math)</span>
+                      <span className="text-stone-500"> : formulas are rendered into the file, so it opens without scripts or internet.</span>
+                    </span>
+                  </label>
+                  <div className="flex flex-wrap gap-2" role="group" aria-label="Other export formats">
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadMarkdown(false)}
+                      className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-white text-[11px] font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                    >
+                      <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadMarkdown(true)}
+                      title="Markdown file plus a figures folder, as a ZIP"
+                      className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-white text-[11px] font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                    >
+                      <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      Markdown + images (.zip)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadLatex}
+                      title="LaTeX source (with a figures folder as a ZIP when the document has figures)"
+                      className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-white text-[11px] font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                    >
+                      <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      LaTeX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { void handleCopyLms(); }}
+                      title="Body-only HTML with inline styles, for the HTML editor of Canvas or another LMS"
+                      className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-white text-[11px] font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                    >
+                      <ClipboardCopy className="w-3.5 h-3.5" aria-hidden="true" />
+                      Copy LMS HTML
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadLms}
+                      className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-white text-[11px] font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
+                    >
+                      <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      LMS HTML file
+                    </button>
+                  </div>
+                  <p role="status" aria-live="polite" className="text-[11px] text-emerald-300 min-h-[1em]">
+                    {exportNotice}
                   </p>
                 </div>
               </div>
@@ -1682,6 +2018,10 @@ export default function App() {
                       renderWaitNotice={renderWaitNotice}
                       startConversion={startConversion}
                       handleApplyChanges={handleApplyChanges}
+                      canUndo={canUndo(historyRef.current[res.pageNumber])}
+                      canRedo={canRedo(historyRef.current[res.pageNumber])}
+                      onUndo={() => handleUndoPage(res.pageNumber)}
+                      onRedo={() => handleRedoPage(res.pageNumber)}
                     />
                   ))
                 )}
@@ -1735,7 +2075,7 @@ export default function App() {
           stylingOptions={stylingOptions}
           isProcessing={isProcessing}
           setIsProcessing={setIsProcessing}
-          setResults={setResults}
+          setResults={commitResults}
         />
       )}
     </div>

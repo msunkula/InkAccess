@@ -8,6 +8,7 @@
 
 import type { ManualSelection, NormPoint } from './types.ts';
 import type { ImageDataLike } from './ink.ts';
+import { cleanupIllumination, normalizeRotation, rotatedSize } from './imageCleanup.ts';
 
 export const compressImage = async (base64: string, maxWidth = 1600, quality = 0.75): Promise<string> => {
   return new Promise((resolve) => {
@@ -138,4 +139,78 @@ export const cropSelection = (
   }
 
   return encodeSmallest(cropCanvas);
+};
+
+export interface PageImage {
+  imageBase64: string;
+  width: number;
+  height: number;
+}
+
+/** Reads a File as a data URL. */
+export const readFileAsDataUrl = (file: Blob): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Could not read file'));
+    reader.readAsDataURL(file);
+  });
+
+/**
+ * Turns an uploaded image file (PNG / JPEG / WebP / GIF / BMP) into a page image:
+ * decoded by the browser (first frame for GIF), flattened onto white (transparent
+ * PNGs), scaled so the long side is at most `maxSide`, encoded as PNG.
+ */
+export const imageFileToPage = async (file: Blob, maxSide = 2400): Promise<PageImage> => {
+  const src = await readFileAsDataUrl(file);
+  const img = new Image();
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error('This image could not be decoded by the browser.'));
+    img.src = src;
+  });
+  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height, 1));
+  const width = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+  const height = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas is not available in this browser.');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+  return { imageBase64: canvas.toDataURL('image/png'), width, height };
+};
+
+/** Rotates a page image clockwise by a multiple of 90 degrees. */
+export const rotatePageImage = async (src: string, deg: number): Promise<PageImage> => {
+  const source = await loadImageToCanvas(src);
+  const r = normalizeRotation(deg);
+  const size = rotatedSize(source.width, source.height, r);
+  if (r === 0) return { imageBase64: src, width: source.width, height: source.height };
+  const canvas = document.createElement('canvas');
+  canvas.width = size.width;
+  canvas.height = size.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { imageBase64: src, width: source.width, height: source.height };
+  ctx.translate(size.width / 2, size.height / 2);
+  ctx.rotate((r * Math.PI) / 180);
+  ctx.drawImage(source, -source.width / 2, -source.height / 2);
+  return { imageBase64: canvas.toDataURL('image/png'), width: size.width, height: size.height };
+};
+
+/** Illumination cleanup (background flattening + contrast) of a page image. */
+export const cleanupPageImage = async (src: string): Promise<PageImage> => {
+  const canvas = await loadImageToCanvas(src);
+  const ctx = canvas.getContext('2d');
+  if (!ctx || canvas.width === 0 || canvas.height === 0) {
+    return { imageBase64: src, width: canvas.width, height: canvas.height };
+  }
+  const input = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const cleaned = cleanupIllumination(input);
+  const output = ctx.createImageData(canvas.width, canvas.height);
+  output.data.set(cleaned.data);
+  ctx.putImageData(output, 0, 0);
+  return { imageBase64: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height };
 };
