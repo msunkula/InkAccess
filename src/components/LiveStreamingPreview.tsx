@@ -9,12 +9,14 @@ import {
   Loader2,
 } from 'lucide-react';
 import { sanitizeHtml } from '../lib/sanitize.ts';
+import { markdownToHtml, stripOuterCodeFence } from '../lib/markdown.ts';
 
+/** Renders the accumulating page Markdown through the same deterministic builder as the final result. */
 export const LiveStreamingPreview = ({
-  html,
+  markdown,
   isComplete
 }: {
-  html: string;
+  markdown: string;
   isComplete: boolean;
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -30,9 +32,10 @@ export const LiveStreamingPreview = ({
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [html]);
+  }, [markdown]);
 
-  const sanitized = sanitizeHtml(html.replace(/```html|```/g, '').trim());
+  // Figures have no cropped image yet while streaming, so they are shown as their descriptions
+  const sanitized = sanitizeHtml(markdownToHtml(stripOuterCodeFence(markdown), { figures: 'describe' }));
 
   return (
     <div className="relative font-sans text-stone-200 text-sm leading-relaxed space-y-3">

@@ -33,9 +33,12 @@ import {
 import { cn } from './lib/cn.ts';
 import { abortableDelay, generateContentWithRetry, isAbortError, setDefaultModel, type RequestOptions } from './lib/gemini.ts';
 import { isLooping, trimRepetition } from './lib/repetition.ts';
-import { formatErrorMessage, safeJsonParse, normalizeHtmlStructure } from './lib/htmlCleanup.ts';
+import { formatErrorMessage, safeJsonParse } from './lib/htmlCleanup.ts';
 import { compressImage } from './lib/images.ts';
 import { buildApplyChangesPrompt } from './lib/prompts.ts';
+import { buildPageHtml, cleanModelMarkdown, restoreMissingFigures } from './lib/markdown.ts';
+import { parseDiagramIndex } from './lib/diagrams.ts';
+import { checkAccessibility } from './lib/accessibility.ts';
 import { autoDetectDiagrams } from './lib/detection.ts';
 import { extractDocTitle, deriveBaseFileName, buildExportHtml } from './lib/export.ts';
 import { convertPage } from './lib/pipeline.ts';
@@ -649,10 +652,11 @@ export default function App() {
         }
         if (signal.aborted) return;
 
-        const prompt = buildApplyChangesPrompt(userRequest, currentResult.htmlContent);
+        // Markdown is the source of truth; legacy pages without it send their HTML instead
+        const prompt = buildApplyChangesPrompt(userRequest, currentResult.markdown ?? currentResult.htmlContent);
 
         const otherWarnings = (currentResult.warnings || []).filter(
-          w => !w.startsWith('Requested change failed') && !w.startsWith('The edited output repeated')
+          w => !w.startsWith('Requested change failed') && !w.startsWith('The edited output repeated') && !w.startsWith('The edit removed')
         );
         try {
           const response = await generateContentWithRetry({
@@ -666,13 +670,27 @@ export default function App() {
             editWarnings.push('The edited output repeated itself and was trimmed. Please check the end of this page.');
           }
 
-          const newHtml = normalizeHtmlStructure((responseText || currentResult.htmlContent).replace(/```html|```/g, '').trim());
+          let newMarkdown = cleanModelMarkdown(responseText);
+          // An empty answer would wipe the page; treat it as a failure so the previous version is kept
+          if (!newMarkdown) throw new Error('The model returned an empty response.');
+          // Diagrams whose [[FIGURE n]] marker the edit dropped are put back at the end of the page
+          const restored = restoreMissingFigures(
+            newMarkdown,
+            currentResult.diagrams.map(d => ({ index: parseDiagramIndex(d.id), description: d.alt }))
+          );
+          newMarkdown = restored.markdown;
+          if (restored.restored > 0) {
+            editWarnings.push(`The edit removed ${restored.restored} diagram${restored.restored === 1 ? '' : 's'}; ${restored.restored === 1 ? 'it was' : 'they were'} put back at the end of the page. Please check the position.`);
+          }
+          const newHtml = buildPageHtml(newMarkdown, conversionMode);
 
           // Update the result in the array
           const warnings = [...otherWarnings, ...editWarnings];
           updatedResults[index] = {
             ...currentResult,
+            markdown: newMarkdown,
             htmlContent: newHtml,
+            accessibilityIssues: checkAccessibility(newHtml),
             warnings: warnings.length > 0 ? warnings : undefined
           };
         } catch (err) {
@@ -1384,6 +1402,8 @@ export default function App() {
           editingPage={editingPage}
           editingHtml={editingHtml}
           setEditingHtml={setEditingHtml}
+          isMarkdown={results.find(r => r.pageNumber === editingPage)?.markdown !== undefined}
+          conversionMode={conversionMode}
           setIsEditingModalOpen={setIsEditingModalOpen}
           modalViewMode={modalViewMode}
           setModalViewMode={setModalViewMode}

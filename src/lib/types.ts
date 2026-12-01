@@ -48,6 +48,9 @@ export type PageStatus = 'ok' | 'error' | 'cancelled';
 export interface PageResult {
   pageNumber: number;
   imageBase64: string;
+  /** Source of truth for the page text: Markdown + LaTeX + [[...]] markers (absent on legacy/error results). */
+  markdown?: string;
+  /** Derived from `markdown` by the deterministic builder (markdown.ts); what preview/export render. */
   htmlContent: string;
   accessibilityIssues: AccessibilityIssue[];
   diagrams: DiagramData[];

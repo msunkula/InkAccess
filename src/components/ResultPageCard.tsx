@@ -190,13 +190,14 @@ export const ResultPageCard = ({
                               <button
                                 onClick={() => {
                                   setEditingPage(res.pageNumber);
-                                  setEditingHtml(res.htmlContent);
+                                  // Markdown is the editable source; legacy pages fall back to their HTML
+                                  setEditingHtml(res.markdown ?? res.htmlContent);
                                   setIsEditingModalOpen(true);
                                 }}
                                 className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-stone-400 hover:text-white text-xs font-black uppercase tracking-widest rounded-full border border-white/10 transition-all"
                               >
                                 <Edit3 className="w-4 h-4" />
-                                Edit HTML
+                                {res.markdown !== undefined ? 'Edit Markdown' : 'Edit HTML'}
                               </button>
                               <button
                                 onClick={() => {

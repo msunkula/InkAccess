@@ -6,108 +6,98 @@
 
 /**
  * Every prompt sent to the model, as plain string builders.
- * Kept in one place so the output format (HTML today) can be swapped later
- * without touching the pipeline or the UI.
+ * Conversion prompts ask for Markdown + LaTeX + `[[...]]` markers; the deterministic
+ * builder in markdown.ts turns that into HTML, so the model never writes tags.
  */
 
 import type { ManualSelection } from './types.ts';
 
+/** Output-format rules shared by every prompt that produces page Markdown. */
+const MARKDOWN_FORMAT_RULES = `
+          OUTPUT FORMAT: MARKDOWN + LATEX (STRICT):
+          - Write plain Markdown only. NEVER write HTML tags of any kind.
+          - Headings:
+            * "## " for ALL numbered questions, primary topic titles, theorem headings, or major section markers (e.g. "## 1. What should I leave out of my formal proofs?", "## 5. How do I prove something is a sup?", "## 24. What is Cauchyness good for?").
+            * "### " for sub-headings, sub-methods, cases, or secondary step headings (e.g. "### Sequential Option:", "### \\( \\epsilon - \\delta \\) Option:").
+            * "#### " only for a third level if the notes clearly have one.
+            * NEVER use a single "# " heading.
+            * NEVER separate a number from its title (NEVER write "24." on one line and the title on the next; ALWAYS write "## 24. Title").
+          - Paragraphs are separated by a blank line.
+          - Lists: "- item" for bullets and "1. item" for numbered steps; indent nested items by 3 spaces. Keep the original numbering.
+          - "> " for quoted text, GitHub pipe tables (with a header row and a |---| separator row) for tables.
+          - **bold**, *italic*, and \`code\` for inline formatting.
+          - Put a blank line before and after every heading, list, table, and marker line.
+
+          NO BOXES OR CALLOUT CONTAINERS (STRICT MANDATE):
+          - NEVER put content into boxes, cards, callouts, or decorative wrappers.
+          - All content MUST flow naturally as headings, paragraphs, lists, quotes, and tables.
+          - If a note is a definition, theorem, example, solution, or remark, present it as clean text with an inline bold label (e.g. "**Definition:** [text]", "**Theorem [Name]:** [statement]", "**Example:** [text]", "**Solution:** [text]").
+
+          MATH RENDERING (EXTREMELY IMPORTANT):
+          - Use LaTeX with MathJax delimiters: \\( inline math \\) and \\[ display math \\].
+          - NEVER use single dollar signs ($) or double dollar signs ($$) for math.
+          - If a formula is on its own line in the notes, use \\[ ... \\] on its own line.
+          - Ensure all mathematical symbols, sub/superscripts, integrals, Greek letters, and equations are captured with 100% LaTeX precision.
+          - Never escape characters inside math for Markdown; write LaTeX exactly as it should render.
+
+          ILLEGIBLE WRITING:
+          - If a word or symbol cannot be read, write [[illegible]], or [[illegible: best guess]] if you have a reasonable guess. Never invent content.
+
+          ANNOTATIONS & MARGIN NOTES (NATURAL UNBOXED FLOW):
+          - If the notes contain handwritten annotations, margin comments, instructor remarks, student additions, or corrections:
+            * Transcribe them naturally as ordinary paragraphs where they appear in the original notes.
+            * Use a bold inline label to denote the note type (e.g. "**Note:** [text]", "**Margin Note:** [text]", "**Correction:** [text]", "**Instructor Remark:** [text]").
+            * NEVER wrap notes in boxes or callouts.
+`;
+
+const ACCURACY_RULES = `
+          CRITICAL ACCURACY & CONTENT MANDATE:
+          - Transcribe every word, formula, and symbol exactly as written.
+          - Do NOT summarize, omit, rephrase, or add information that is not in the image.
+          - Preserve all worked examples with step-by-step solutions exactly as written.
+`;
+
+const RETURN_MARKDOWN_ONLY = `
+          Return ONLY the Markdown. Do not wrap it in code fences (\`\`\`markdown) and do not add any commentary.
+`;
+
 /** Page transcription (text only / side-by-side modes). */
 export const buildTranscriptionPrompt = (): string => `
-          Convert the attached handwritten lecture notes page into a WCAG 2.2 Level AA compliant, clean, semantic HTML document chunk.
-          
-          CRITICAL ACCURACY & CONTENT MANDATE:
-          - Transcribe every word, formula, and symbol exactly as written.
-          - Do NOT summarize, omit, rephrase, or add information that is not in the image.
-          - Preserve all worked examples with step-by-step solutions exactly as written.
-          
-          NO BOXES OR CALLOUT CONTAINERS (STRICT MANDATE):
-          - NEVER put content into colored boxes, card containers, or decorative wrappers.
-          - DO NOT use <div class="definition">, <div class="theorem">, <div class="example">, <div class="important">, <div class="warning">, <div class="solution">, <div class="steps">, or any arbitrary wrapper divs.
-          - All content MUST flow naturally using standard, unboxed semantic HTML tags: <h4>, <h5>, <p>, <ul>, <ol>, <li>, <blockquote>, <table>, <code>.
-          - If a note is a definition, theorem, example, solution, or remark, present it as clean text with inline bold labeling (e.g. <p><strong>Definition:</strong> [text]</p>, <p><strong>Theorem [Name]:</strong> [statement]</p>, <p><strong>Example:</strong> [text]</p>).
-
-          STRICT UNIFORM TEMPLATE & HEADING STRUCTURE (CONSISTENCY ACROSS ALL PAGES):
-          - ALL numbered questions, primary topic titles, theorem headings, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>).
-          - NEVER use <h3> inside the page content.
-          - NEVER separate a number from its title (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS write <h4>24. Title</h4>).
-          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Sequential Option:</h5>, <h5>\\( \\epsilon - \\delta \\) Option:</h5>).
-          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
-          - For lists of items, use <ul><li>...</li></ul> or <ol><li>...</li></ol>.
-
-          MATH RENDERING (EXTREMELY IMPORTANT):
-          - Use proper MathJax delimiters: \\( inline math \\) and \\[ display math \\].
-          - NEVER use single dollar signs ($) or double dollar signs ($$) for math.
-          - If a formula is on its own line in the notes, use \\[ ... \\].
-          - Ensure all mathematical symbols, sub/superscripts, integrals, Greek letters, and equations are captured with 100% LaTeX precision.
-
+          Transcribe the attached handwritten lecture notes page into clean, well-structured Markdown with LaTeX math. The result is converted to a WCAG 2.2 Level AA compliant web page.
+          ${ACCURACY_RULES}
+          ${MARKDOWN_FORMAT_RULES}
           VISUAL DESCRIPTIONS:
-          - For any diagram, graph, or illustration where inline diagram crop is not used, provide a detailed description inside <div class="visual-desc"><strong>Visual Description:</strong> ...</div>.
-
-          ANNOTATIONS & MARGIN NOTES (NATURAL UNBOXED FLOW):
-          - If the notes contain handwritten annotations, margin comments, instructor remarks, student additions, or corrections:
-            * Transcribe them naturally as inline text within standard <p> paragraphs.
-            * Use bold inline labeling to clearly denote the note type (e.g. <p><strong>Note:</strong> [text]</p>, <p><strong>Margin Note:</strong> [text]</p>, <p><strong>Correction:</strong> [text]</p>, <p><strong>Instructor Remark:</strong> [text]</p>).
-            * NEVER wrap notes in <aside> or colored callout containers.
-            * Flow them naturally where they appear in the original notes.
-
-          Return ONLY the clean HTML chunk. Do not include markdown code fences (\`\`\`html) or wrapper <div class="page-content">.
+          - For any diagram, graph, or illustration, write a line of the form
+            [[DESCRIBE: detailed description]]
+            on its own line exactly where it appears, explaining axes, trends, labels, formulas, and connections.
+          ${RETURN_MARKDOWN_ONLY}
         `;
 
-/** Page transcription with inline diagram placeholders for the given selections. */
+/** Page transcription with figure markers for the given diagram selections (0-based, matching diag-N). */
 export const buildInlineDiagramsPrompt = (selections: ManualSelection[]): string => `
-          Convert the attached handwritten lecture notes page into a clean, WCAG 2.2 Level AA compliant semantic HTML document chunk with INLINE DIAGRAMS.
-          
-          CRITICAL ACCURACY & CONTENT MANDATE:
-          - Transcribe every word, formula, and symbol exactly as written.
-          - Do NOT summarize, omit, rephrase, or add information that is not in the image.
-          - Preserve all worked examples with step-by-step solutions exactly as written.
-          
-          NO BOXES OR CALLOUT CONTAINERS (STRICT MANDATE):
-          - NEVER put content into colored boxes, card containers, or decorative wrappers.
-          - DO NOT use <div class="definition">, <div class="theorem">, <div class="example">, <div class="important">, <div class="warning">, <div class="solution">, <div class="steps">, or any arbitrary wrapper divs.
-          - All content MUST flow naturally using standard, unboxed semantic HTML tags: <h4>, <h5>, <p>, <ul>, <ol>, <li>, <blockquote>, <table>, <code>.
-          - If a note is a definition, theorem, example, solution, or remark, present it as clean text with inline bold labeling (e.g. <p><strong>Definition:</strong> [text]</p>, <p><strong>Theorem [Name]:</strong> [statement]</p>, <p><strong>Example:</strong> [text]</p>).
-
-          STRICT UNIFORM TEMPLATE & HEADING STRUCTURE (CONSISTENCY ACROSS ALL PAGES):
-          - ALL numbered questions, primary topic titles, theorem headings, or major section markers MUST consistently use <h4> (e.g. <h4>1. What should I leave out of my formal proofs?</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>).
-          - NEVER use <h3> inside the page content.
-          - NEVER separate a number from its title (e.g. NEVER output <p>24.</p><h4>Title</h4>; ALWAYS write <h4>24. Title</h4>).
-          - Use <h5> for sub-headings, sub-methods, or secondary step headings (e.g. <h5>Sequential Option:</h5>, <h5>\\( \\epsilon - \\delta \\) Option:</h5>).
-          - Every paragraph or explanation MUST be wrapped in a <p>...</p> tag (never leave bare, unwrapped text).
-          - For lists of items, use <ul><li>...</li></ul> or <ol><li>...</li></ol>.
-
-          MATH RENDERING (EXTREMELY IMPORTANT):
-          - Use proper MathJax delimiters: \\( inline math \\) and \\[ display math \\].
-          - NEVER use single dollar signs ($) or double dollar signs ($$) for math.
-          - If a formula is on its own line in the notes, use \\[ ... \\].
-          - Ensure all mathematical symbols, sub/superscripts, integrals, Greek letters, and equations are captured with 100% LaTeX precision.
-
-          ANNOTATIONS & MARGIN NOTES (NATURAL UNBOXED FLOW):
-          - If the notes contain handwritten annotations, margin comments, instructor remarks, student additions, or corrections:
-            * Transcribe them naturally as inline text within standard <p> paragraphs.
-            * Use bold inline labeling to clearly denote the note type (e.g. <p><strong>Note:</strong> [text]</p>, <p><strong>Margin Note:</strong> [text]</p>, <p><strong>Correction:</strong> [text]</p>, <p><strong>Instructor Remark:</strong> [text]</p>).
-            * NEVER wrap notes in <aside> or colored callout containers.
-            * Flow them naturally where they appear in the original notes.
-
-          DIAGRAM PLACEMENT (MANDATORY): 
+          Transcribe the attached handwritten lecture notes page into clean, well-structured Markdown with LaTeX math and INLINE DIAGRAMS. The result is converted to a WCAG 2.2 Level AA compliant web page.
+          ${ACCURACY_RULES}
+          ${MARKDOWN_FORMAT_RULES}
+          DIAGRAM PLACEMENT (MANDATORY):
           I have manually identified ${selections.length} diagrams on this page at the following normalized coordinates [ymin, xmin, ymax, xmax] (0-1000):
-          ${selections.map((s, idx) => `diag-${idx}: [${s.bounds.ymin}, ${s.bounds.xmin}, ${s.bounds.ymax}, ${s.bounds.xmax}] ${s.alt ? `(User Provided Alt: ${s.alt})` : ''}`).join('\n')}
+          ${selections.map((s, idx) => `Figure ${idx}: [${s.bounds.ymin}, ${s.bounds.xmin}, ${s.bounds.ymax}, ${s.bounds.xmax}] ${s.alt ? `(User Provided Alt: ${s.alt})` : ''}`).join('\n')}
 
           DIAGRAMS VS ANNOTATIONS MANDATE:
-          - Only crop and place <diagram-placeholder> for the identified diagrams (graphs, plots, sketches, flowcharts).
-          - Handwritten text, margin notes, callout arrows, and instructor remarks are ANNOTATIONS, NOT diagrams, and MUST be transcribed as standard inline text.
+          - Only place figure markers for the identified diagrams (graphs, plots, sketches, flowcharts).
+          - Handwritten text, margin notes, callout arrows, and instructor remarks are ANNOTATIONS, NOT diagrams, and MUST be transcribed as ordinary text.
 
-          In the HTML output, you MUST place a special tag <diagram-placeholder id="diag-N" ymin="Y1" xmin="X1" ymax="Y2" xmax="X2" alt="Detailed description of the diagram"></diagram-placeholder> exactly where each diagram appears in the notes.
-          Use the IDs provided (diag-0, diag-1, etc.) and the coordinates I gave you.
-          
-          ALT TEXT GUIDELINES (CRITICAL FOR ACCESSIBILITY):
-          - MANDATORY: The 'alt' attribute MUST NOT be empty. You MUST provide a comprehensive, high-fidelity description for every diagram.
+          For each figure listed above, write exactly one line of the form
+            [[FIGURE n: detailed description of the diagram]]
+          on its own line exactly where the diagram appears in the notes, where n is the figure number given above (0, 1, 2, ...).
+          Use each figure number once. Do not invent figure numbers that are not listed.
+
+          DESCRIPTION GUIDELINES (CRITICAL FOR ACCESSIBILITY):
+          - MANDATORY: The description MUST NOT be empty. Provide a comprehensive, high-fidelity description for every figure.
           - If a 'User Provided Alt' is given, use it as a starting point but expand it into a full technical description.
           - If NO 'User Provided Alt' is given, generate a complete description from scratch based on the visual content explaining axes, trends, labels, formulas, and connections.
-          - Do NOT create a separate <div class="visual-desc"> for diagrams with a <diagram-placeholder>; the description belongs in the 'alt' attribute.
-
-          Return ONLY the clean HTML chunk. Do not include markdown code fences (\`\`\`html) or wrapper <div class="page-content">.
+          - Keep the description on the same line as the marker and do not use "]]" inside it.
+          - Do NOT also write a separate description paragraph or a [[DESCRIBE: ...]] line for a figure that has a [[FIGURE n: ...]] marker.
+          ${RETURN_MARKDOWN_ONLY}
         `;
 
 /** Whole-page diagram detection used by Auto Detect (returns a JSON array of boxes). */
@@ -175,80 +165,41 @@ export const buildDiagramRefinePrompt = (): string => `
         }
       `;
 
-/** Second-pass WCAG cleanup of a converted page (Quality mode). */
-export const buildWcagCleanupPrompt = (html: string, pageNumber: number): string => `
-    You are an accessibility and document structure expert specializing in WCAG 2.2 Level AA compliance for handwritten academic notes.
-    
-    TASK: Clean up the following HTML transcription of handwritten lecture notes to ensure full WCAG 2.2 AA compliance, preserve all numbering and headings, and maintain a clean semantic notes structure without boxes.
-    
-    CURRENT HTML (Page ${pageNumber}):
-    ${html}
-    
-    CRITICAL RULES:
-    1. PRESERVE ALL NUMBERINGS & HEADINGS (DO NOT MISS OR DROP ANY NUMBER):
-       - Maintain all numbered questions, section numbers, theorem numbers, exercise numbers, and list markers (e.g. 1., 2., 24., Q1., Question 3, (a), (b), (i), (ii), Case 1, Step 1).
-       - Never drop numbers or convert numbered headings into generic unnumbered paragraphs.
-    2. UNIFORM SEMANTIC HEADING STRUCTURE:
-       - Ensure all primary numbered questions, main topics, and major section titles use <h4> with their numbers intact (e.g. <h4>1. Title</h4>, <h4>5. How do I prove something is a sup?</h4>, <h4>24. What is Cauchyness good for?</h4>, <h4>Theorem 2.1: Bolzano-Weierstrass</h4>).
-       - NEVER use <h3> inside page content (h3 is reserved for the outer page divider).
-       - Sub-headings, sub-methods, cases, or step headings MUST use <h5> (e.g. <h5>(a) Algebraic Method</h5>, <h5>Case 1: When \\( x \\ge 0 \\)</h5>, <h5>Step 1: Base Case</h5>).
-       - NEVER split a number into a <p> tag before an <h4> (e.g. fix <p>24.</p><h4>Title</h4> into <h4>24. Title</h4>).
-    3. NO BOXES OR CALLOUT CONTAINERS:
-       - Remove all colored callout containers (<div class="definition">, <div class="theorem">, <div class="example">, <div class="important">, <div class="warning">, <div class="solution">, <div class="steps">).
-       - Unwrap their content into clean standard semantic HTML: <h4>, <h5>, <h6>, <p>, <ul>, <ol>, <table>.
-       - Use inline bold labeling for definitions/notes/solutions: <p><strong>Definition 1:</strong> ...</p>, <p><strong>Solution:</strong> ...</p>.
-    4. ORDERED & UNORDERED LISTS:
-       - For sequential steps, algorithms, or numbered points, use <ol><li>...</li></ol>.
-       - For bullet points, use <ul><li>...</li></ul>.
-    5. PARAGRAPH WRAPPING: Ensure every block of explanatory text is enclosed in a <p> tag.
-    6. MATH DELIMITERS: Ensure all math uses MathJax \\( inline \\) and \\[ display \\]. NEVER use single or double dollar signs.
-    7. PRESERVE DIAGRAMS: Do NOT remove or modify <diagram-placeholder> tags. Ensure their 'id' and 'alt' attributes remain intact.
-    8. UNBOXED NOTES & REMARKS:
-       - Ensure annotations, notes, and margin remarks flow naturally as standard <p> text with bold labels (e.g. <p><strong>Note:</strong> ...</p>).
-       - Do NOT use <aside> or arbitrary callout boxes.
-    
-    INSTRUCTIONS:
-    - Return ONLY the cleaned HTML.
-    - Do not include markdown code blocks or explanations.
-  `;
+/** "Request AI Changes" applied to one page's Markdown. */
+export const buildApplyChangesPrompt = (userRequest: string, markdown: string): string => `
+          You are an expert academic editor for accessible lecture notes written in Markdown with LaTeX math.
 
-/** "Request AI Changes" applied to one page's HTML. */
-export const buildApplyChangesPrompt = (userRequest: string, html: string): string => `
-          You are an expert academic editor specializing in clean semantic HTML and WCAG 2.2 AA accessibility for handwritten lecture notes.
-          
           USER REQUEST: "${userRequest}"
-          
-          CURRENT HTML CONTENT:
-          ${html}
-          
+
+          CURRENT PAGE MARKDOWN:
+          ${markdown}
+
           INSTRUCTIONS:
           1. Apply the user's request precisely while preserving the overall notes structure.
           2. PRESERVE ALL NUMBERINGS & HEADINGS: Never drop question numbers, section numbers, theorem indices, or list numbers (e.g. 1., 2., 24., Q1., (a), Step 1, Case 1).
-          3. UNIFORM HEADING HIERARCHY:
-             - Use <h4> with numbers for all primary topics, theorems, and questions (e.g. <h4>24. What is Cauchyness good for?</h4>, <h4>Theorem 2.1: ...</h4>).
-             - NEVER use <h3> inside page content.
-             - NEVER separate numbers into a <p> tag before <h4> (e.g. avoid <p>24.</p><h4>Title</h4>).
-             - Use <h5> for sub-headings, sub-methods, cases, or step headers (e.g. <h5>(a) Algebraic Solution</h5>, <h5>Case 1: ...</h5>).
-          4. NO BOXES: Never wrap content in colored box containers (<div class="definition">, <div class="theorem">, <div class="example">, etc.). Use clean semantic HTML tags (<h4>, <h5>, <h6>, <p>, <ul>, <ol>, <table>).
-          5. PRESERVE DIAGRAMS: DO NOT remove or modify any <diagram-placeholder> tags unless specifically requested.
-          6. MATHJAX PRECISION: Preserve all MathJax formatting (\\( inline \\) and \\[ display \\]).
-          7. UNBOXED NOTES: Ensure annotations, notes, and remarks flow naturally as standard <p> text with bold labels without <aside> or callout containers.
-          8. Return ONLY the updated HTML content. Do not include markdown code blocks.
+          3. Keep the same format rules:
+             - "## " with numbers for all primary topics, theorems, and questions (e.g. "## 24. What is Cauchyness good for?"), "### " for sub-headings, cases, or steps. Never use "# ".
+             - Never separate a number from its title.
+             - Plain Markdown only (paragraphs, "-" / "1." lists, "> " quotes, pipe tables, **bold**, *italic*). NEVER write HTML tags.
+             - NO BOXES: never wrap content in boxes or callouts; use inline bold labels such as "**Definition:**" or "**Note:**".
+          4. PRESERVE MARKERS: keep every [[FIGURE n: ...]] line (same n, on its own line), every [[DESCRIBE: ...]] line, and every [[illegible...]] marker unless the request specifically asks to change them.
+          5. MATH PRECISION: Preserve all LaTeX exactly, with \\( inline \\) and \\[ display \\] delimiters. Never use $ or $$.
+          6. Return ONLY the complete updated page Markdown. Do not wrap it in code fences and do not add commentary.
         `;
 
-/** "Refine with AI" in the manual HTML editor modal. */
-export const buildHtmlRefinePrompt = (html: string): string => `
-                            You are an expert academic editor specializing in clean semantic HTML and WCAG 2.2 AA accessibility for handwritten lecture notes.
-                            
-                            TASK: Clean up and refine the HTML structure while maintaining all content, formulas, numberings, and notes structure.
-                            
-                            CURRENT HTML:
-                            ${html}
-                            
+/** "Refine with AI" in the manual page editor modal (works on the page Markdown). */
+export const buildMarkdownRefinePrompt = (markdown: string): string => `
+                            You are an expert academic editor for accessible lecture notes written in Markdown with LaTeX math.
+
+                            TASK: Clean up and refine the Markdown structure while maintaining all content, formulas, numberings, and notes structure.
+
+                            CURRENT MARKDOWN:
+                            ${markdown}
+
                             INSTRUCTIONS:
                             1. PRESERVE ALL NUMBERINGS & HEADINGS: Maintain all question numbers, section numbers, theorem labels, and list numbers (e.g. 1., 2., 24., Q1., (a), Step 1).
-                            2. UNIFORM HEADING STRUCTURE: Use <h4> for primary topics/questions/theorems with numbers included, and <h5> for sub-headings/steps/cases. Never use <h3> inside page content.
-                            3. NO BOXES: Never wrap content in colored box containers (<div class="definition">, <div class="theorem">, etc.). Use clean semantic HTML tags (<h4>, <h5>, <h6>, <p>, <ul>, <ol>, <table>).
-                            4. Preserve all MathJax formatting (\\( inline \\) and \\[ display \\]) and diagram placeholders (<diagram-placeholder>).
-                            5. Return ONLY the cleaned HTML without markdown code fences.
+                            2. UNIFORM HEADING STRUCTURE: Use "## " for primary topics/questions/theorems with numbers included, and "### " for sub-headings/steps/cases. Never use "# ".
+                            3. NO BOXES: Never wrap content in boxes or callouts; use inline bold labels such as "**Definition:**". Plain Markdown only, never HTML tags.
+                            4. Preserve all LaTeX (\\( inline \\) and \\[ display \\]) and every [[FIGURE n: ...]], [[DESCRIBE: ...]] and [[illegible...]] marker.
+                            5. Return ONLY the refined Markdown without code fences.
                           `;

@@ -280,7 +280,7 @@ export const ProcessingStudio = ({
                                     : "text-stone-400 hover:text-white"
                                 )}
                               >
-                                Raw HTML
+                                Raw Markdown
                               </button>
                             </div>
                           </div>
@@ -289,7 +289,7 @@ export const ProcessingStudio = ({
                             {pageText ? (
                               processingStreamTab === 'rendered' ? (
                                 <LiveStreamingPreview
-                                  html={pageText}
+                                  markdown={pageText}
                                   isComplete={isPageDone}
                                 />
                               ) : (

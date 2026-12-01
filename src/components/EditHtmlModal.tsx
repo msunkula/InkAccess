@@ -18,8 +18,9 @@ import {
 import { cn } from '../lib/cn.ts';
 import { generateContentWithRetry } from '../lib/gemini.ts';
 import { sanitizeHtml } from '../lib/sanitize.ts';
-import { normalizeHtmlStructure } from '../lib/htmlCleanup.ts';
-import { buildHtmlRefinePrompt } from '../lib/prompts.ts';
+import { buildMarkdownRefinePrompt } from '../lib/prompts.ts';
+import { buildPageHtml, cleanModelMarkdown, markdownToHtml } from '../lib/markdown.ts';
+import { checkAccessibility } from '../lib/accessibility.ts';
 import { getTemplateCss } from '../lib/templateCss.ts';
 import type { StylingOptions, PageResult, ModalViewMode } from '../lib/types.ts';
 
@@ -27,8 +28,12 @@ type SetState<T> = React.Dispatch<React.SetStateAction<T>>;
 
 export interface EditHtmlModalProps {
   editingPage: number | null;
+  /** The page Markdown being edited (raw HTML for legacy pages that have no Markdown). */
   editingHtml: string;
   setEditingHtml: SetState<string>;
+  /** False only for legacy pages without Markdown; those are edited as HTML. */
+  isMarkdown: boolean;
+  conversionMode: string;
   setIsEditingModalOpen: SetState<boolean>;
   modalViewMode: ModalViewMode;
   setModalViewMode: SetState<ModalViewMode>;
@@ -41,11 +46,13 @@ export interface EditHtmlModalProps {
   setResults: SetState<PageResult[]>;
 }
 
-/** Manual HTML editor for one page (editor / preview / split) with "Refine with AI". */
+/** Manual page editor (Markdown + live HTML preview; editor / preview / split) with "Refine with AI". */
 export const EditHtmlModal = ({
   editingPage,
   editingHtml,
   setEditingHtml,
+  isMarkdown,
+  conversionMode,
   setIsEditingModalOpen,
   modalViewMode,
   setModalViewMode,
@@ -65,8 +72,8 @@ export const EditHtmlModal = ({
                   <Edit3 className="w-5 h-5 text-emerald-500" />
                 </div>
                 <div>
-                  <h2 className="text-xl font-bold">Edit Page {editingPage} HTML</h2>
-                  <p className="text-xs font-black uppercase tracking-widest text-stone-500 mt-1">Manual HTML Editor</p>
+                  <h2 className="text-xl font-bold">Edit Page {editingPage} {isMarkdown ? 'Markdown' : 'HTML'}</h2>
+                  <p className="text-xs font-black uppercase tracking-widest text-stone-500 mt-1">{isMarkdown ? 'Manual Markdown Editor' : 'Manual HTML Editor'}</p>
                 </div>
               </div>
               <button
@@ -143,7 +150,10 @@ export const EditHtmlModal = ({
                       <style>{getTemplateCss(stylingOptions)}</style>
                       <div
                         className="prose prose-stone max-w-none"
-                        dangerouslySetInnerHTML={{ __html: sanitizeHtml(editingHtml) }}
+                        dangerouslySetInnerHTML={{
+                          // Figures show their description here; the saved page keeps the cropped images
+                          __html: sanitizeHtml(isMarkdown ? markdownToHtml(editingHtml, { figures: 'describe' }) : editingHtml)
+                        }}
                       />
                     </div>
                   </div>
@@ -156,12 +166,12 @@ export const EditHtmlModal = ({
                     onClick={async () => {
                       setIsProcessing(true);
                       try {
-                        const prompt = buildHtmlRefinePrompt(editingHtml);
+                        const prompt = buildMarkdownRefinePrompt(editingHtml);
                         const response = await generateContentWithRetry({
                           contents: [{ parts: [{ text: prompt }] }]
                         });
                         if (response.text) {
-                          setEditingHtml(normalizeHtmlStructure(response.text.replace(/```html|```/g, '').trim()));
+                          setEditingHtml(cleanModelMarkdown(response.text));
                         }
                       } catch (err) {
                         console.error(err);
@@ -169,7 +179,7 @@ export const EditHtmlModal = ({
                         setIsProcessing(false);
                       }
                     }}
-                    disabled={isProcessing}
+                    disabled={isProcessing || !isMarkdown}
                     className="flex items-center gap-2 px-6 py-3 bg-white/5 hover:bg-white/10 text-white text-sm font-bold uppercase tracking-widest rounded-2xl border border-white/10 transition-all disabled:opacity-50"
                   >
                     {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
@@ -187,9 +197,13 @@ export const EditHtmlModal = ({
                   <button
                     onClick={() => {
                       if (editingPage !== null) {
-                        setResults(prev => prev.map(p =>
-                          p.pageNumber === editingPage ? { ...p, htmlContent: editingHtml } : p
-                        ));
+                        setResults(prev => prev.map(p => {
+                          if (p.pageNumber !== editingPage) return p;
+                          // Legacy HTML pages are saved as-is; Markdown pages rebuild their HTML
+                          if (!isMarkdown) return { ...p, htmlContent: editingHtml };
+                          const htmlContent = buildPageHtml(editingHtml, conversionMode);
+                          return { ...p, markdown: editingHtml, htmlContent, accessibilityIssues: checkAccessibility(htmlContent) };
+                        }));
                       }
                       setIsEditingModalOpen(false);
                     }}
