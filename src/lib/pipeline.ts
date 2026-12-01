@@ -29,8 +29,23 @@ import { applyRedraw, redrawFigure } from './redraw.ts';
 import { firstSentence, plainTitle, polishAlt } from './altText.ts';
 import type { DiagramData, ManualSelection, PagePreview, PageResult, ConversionMode, SpeedPreset, ProcessingPhase } from './types.ts';
 
-// Converted pages keyed by image prefix + settings (only results without warnings are cached)
+// Converted pages keyed by an image fingerprint + settings (only results without warnings are cached)
 const resultCache = new Map<string, PageResult>();
+
+/**
+ * Fingerprint of the whole page image (length + two FNV-1a hashes). A fixed-length prefix is not
+ * enough: same-sized pages with blank top margins share their first kilobyte of PNG/JPEG data.
+ */
+export const imageFingerprint = (data: string): string => {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < data.length; i++) {
+    const c = data.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x5bd1e995) ^ (h2 >>> 15);
+  }
+  return `${data.length.toString(36)}-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+};
 
 /** How many figure descriptions run at once. */
 const DESCRIBE_CONCURRENCY = 2;
@@ -78,7 +93,7 @@ export const convertPage = async (preview: PagePreview, options: ConvertPageOpti
         const pageWarnings: string[] = [...(options.initialWarnings || [])];
 
         // 4. Intelligent Caching check
-        const cacheKey = `${preview.imageBase64.substring(0, 1000)}_${conversionMode}_${selectionsKey(selections)}_${snapToInk ? 'snap' : 'raw'}_${speedPreset}${redrawFigures ? '_redraw' : ''}`;
+        const cacheKey = `${imageFingerprint(preview.imageBase64)}_${conversionMode}_${selectionsKey(selections)}_${snapToInk ? 'snap' : 'raw'}_${speedPreset}${redrawFigures ? '_redraw' : ''}`;
         if (resultCache.has(cacheKey)) {
           const cached = resultCache.get(cacheKey)!;
           onStream(cached.markdown ?? '');
