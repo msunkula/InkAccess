@@ -14,6 +14,21 @@ import Database from "better-sqlite3";
 import { GoogleGenAI, Modality } from "@google/genai";
 import { WebSocketServer, WebSocket } from "ws";
 import { classifyError, extractRetryDelaySeconds, isDailyQuotaText } from "./src/lib/gemini.ts";
+import {
+  MODEL_INFO,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  checkBearer,
+  clientIpFrom,
+  createRateLimiter,
+  envInt,
+  isValidContents,
+  parseBodyLimit,
+  parseTrustProxy,
+  rateLimitBody,
+  resolveModel,
+  sanitizeGenerationConfig,
+  validateFeedback,
+} from "./src/server/security.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,6 +44,15 @@ const ai = new GoogleGenAI({
 
 const DEFAULT_MODEL = "gemini-3.1-flash-lite";
 const SECONDARY_MODEL = "gemini-3.8-flash";
+
+// Hardening limits (all overridable through the environment, see .env.example)
+const MAX_OUTPUT_TOKENS = envInt(process.env.GEMINI_MAX_OUTPUT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS, 256, 65536);
+const MAX_BODY_SIZE = parseBodyLimit(process.env.MAX_BODY_SIZE, "15mb");
+const RATE_LIMIT_WINDOW_MS = envInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000, 1000, 3_600_000);
+const RATE_LIMIT_MAX = envInt(process.env.RATE_LIMIT_MAX, 120, 1, 100_000);
+const LIVE_RATE_LIMIT_MAX = envInt(process.env.LIVE_RATE_LIMIT_MAX, 10, 1, 10_000);
+const FEEDBACK_RATE_LIMIT_MAX = envInt(process.env.FEEDBACK_RATE_LIMIT_MAX, 10, 1, 10_000);
+const TRUST_PROXY = parseTrustProxy(process.env.TRUST_PROXY);
 
 function toSafeHttpStatus(statusCode?: number): number {
   if (!statusCode || typeof statusCode !== "number") return 500;
@@ -79,10 +103,58 @@ function sendGeminiError(res: express.Response, info: GeminiErrorInfo) {
   });
 }
 
+// Validate model + contents and build the sanitized upstream request, or answer 400 and return null.
+function prepareGeminiRequest(req: express.Request, res: express.Response) {
+  const { model, contents, config } = req.body || {};
+  if (!contents || !isValidContents(contents)) {
+    res.status(400).json({ error: "Missing or invalid 'contents' in request body.", status: 400 });
+    return null;
+  }
+  const resolvedModel = resolveModel(model, DEFAULT_MODEL);
+  if (!resolvedModel) {
+    res.status(400).json({ error: `Model '${String(model)}' is not available on this server.`, status: 400 });
+    return null;
+  }
+  return {
+    model: resolvedModel,
+    contents,
+    config: sanitizeGenerationConfig(config, { maxOutputTokens: MAX_OUTPUT_TOKENS }),
+  };
+}
+
+// Abort the upstream Gemini call when the client goes away before we finished responding.
+function abortOnDisconnect(res: express.Response): AbortController {
+  const controller = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) controller.abort();
+  });
+  return controller;
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+
+  // Behind a reverse proxy, TRUST_PROXY lets req.ip reflect the real client for rate limiting
+  if (TRUST_PROXY !== false) {
+    app.set("trust proxy", TRUST_PROXY);
+  }
 
   // Initialize database
   const db = new Database("feedback.db");
@@ -95,20 +167,44 @@ async function startServer() {
     )
   `);
 
+  // Per-IP sliding-window rate limits (in-memory, per process)
+  const geminiLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: RATE_LIMIT_MAX });
+  const liveLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: LIVE_RATE_LIMIT_MAX });
+  const feedbackLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: FEEDBACK_RATE_LIMIT_MAX });
+  const pruneTimer = setInterval(() => {
+    geminiLimiter.prune();
+    liveLimiter.prune();
+    feedbackLimiter.prune();
+  }, Math.max(RATE_LIMIT_WINDOW_MS, 60_000));
+  pruneTimer.unref();
+
+  const rateLimit = (limiter: ReturnType<typeof createRateLimiter>): express.RequestHandler => (req, res, next) => {
+    const key = req.ip || req.socket.remoteAddress || "unknown";
+    const result = limiter.check(key);
+    if (!result.allowed) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+      return res.status(429).json(rateLimitBody(result.retryAfterSeconds));
+    }
+    next();
+  };
+
+  // Rate limits run before body parsing so rejected requests never buffer a large payload.
+  // The cheap GET /api/gemini/status probe is not counted.
+  const geminiRateLimit = rateLimit(geminiLimiter);
+  app.use("/api/gemini", (req, res, next) => (req.method === "GET" ? next() : geminiRateLimit(req, res, next)));
+  const feedbackRateLimit = rateLimit(feedbackLimiter);
+  app.use("/api/feedback", (req, res, next) => (req.method === "POST" ? feedbackRateLimit(req, res, next) : next()));
+
   // Allow larger payloads for high-resolution scanned note images
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+  app.use(express.json({ limit: MAX_BODY_SIZE }));
+  app.use(express.urlencoded({ extended: true, limit: MAX_BODY_SIZE }));
 
   // API routes
   app.get("/api/gemini/status", (_req, res) => {
     res.json({
       live: Boolean(process.env.GEMINI_API_KEY),
       model: DEFAULT_MODEL,
-      availableModels: [
-        { id: "gemini-3.1-flash-lite", name: "Gemini 3.1 Flash Lite", tag: "Fastest" },
-        { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", tag: "Balanced" },
-        { id: "gemini-3.8-pro", name: "Gemini 3.8 Pro", tag: "In-Depth" },
-      ]
+      availableModels: MODEL_INFO,
     });
   });
 
@@ -122,13 +218,11 @@ async function startServer() {
         });
       }
 
-      const { model, contents, config } = req.body;
-      if (!contents) {
-        return res.status(400).json({ error: "Missing 'contents' in request body." });
-      }
-
-      const requestedModel = model || DEFAULT_MODEL;
+      const prepared = prepareGeminiRequest(req, res);
+      if (!prepared) return;
+      const { model: requestedModel, contents, config } = prepared;
       const fallbackModel = requestedModel === DEFAULT_MODEL ? SECONDARY_MODEL : DEFAULT_MODEL;
+      const controller = abortOnDisconnect(res);
 
       let attempt = 0;
       // Keep server-side retries short: the client retries with visible "Waiting N s" feedback
@@ -137,19 +231,23 @@ async function startServer() {
       let lastError: any = null;
 
       while (attempt < maxRetries) {
+        if (controller.signal.aborted) return;
         try {
           // First attempt uses the requested model; a transient retry tries the fallback model
           const currentModel = attempt === 0 ? requestedModel : fallbackModel;
           const response = await ai.models.generateContent({
             model: currentModel,
             contents,
-            config,
+            config: { ...config, abortSignal: controller.signal },
           });
 
+          if (controller.signal.aborted) return;
           return res.json({
             text: response.text || "",
           });
         } catch (err: any) {
+          // The client disconnected: nobody is waiting for an answer, so stop quietly
+          if (controller.signal.aborted) return;
           lastError = err;
           attempt++;
           const info = describeGeminiError(err, "Failed to generate content from Gemini API.");
@@ -165,13 +263,15 @@ async function startServer() {
           }
 
           const delayMs = 1200 * Math.pow(2, attempt - 1) + Math.random() * 400;
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          await abortableDelay(delayMs, controller.signal);
         }
       }
 
+      if (controller.signal.aborted) return;
       return sendGeminiError(res, describeGeminiError(lastError, "Failed to generate content from Gemini API."));
     } catch (outerErr: any) {
       console.error("[Server Gemini API] Unhandled error:", outerErr);
+      if (res.headersSent || res.writableEnded) return;
       return res.status(500).json({
         error: outerErr?.message || "Internal server error during generation.",
       });
@@ -180,6 +280,7 @@ async function startServer() {
 
   // Server-side streaming generate content route (Server-Sent Events)
   app.post("/api/gemini/stream", async (req, res) => {
+    let controller: AbortController | null = null;
     try {
       if (!process.env.GEMINI_API_KEY) {
         return res.status(500).json({
@@ -188,31 +289,39 @@ async function startServer() {
         });
       }
 
-      const { model = DEFAULT_MODEL, contents, config } = req.body;
-      if (!contents) {
-        return res.status(400).json({ error: "Missing 'contents' in request body." });
-      }
+      const prepared = prepareGeminiRequest(req, res);
+      if (!prepared) return;
+      controller = abortOnDisconnect(res);
 
       const responseStream = await ai.models.generateContentStream({
-        model: model || DEFAULT_MODEL,
-        contents,
-        config,
+        model: prepared.model,
+        contents: prepared.contents,
+        config: { ...prepared.config, abortSignal: controller.signal },
       });
 
+      if (controller.signal.aborted) return;
       res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache, no-transform");
       res.setHeader("Connection", "keep-alive");
       res.setHeader("X-Accel-Buffering", "no");
 
       for await (const chunk of responseStream) {
+        // Stop pulling tokens (and paying for them) once the client has gone
+        if (controller.signal.aborted) break;
         if (chunk.text) {
           res.write(`data: ${JSON.stringify({ text: chunk.text })}\n\n`);
         }
       }
 
+      if (controller.signal.aborted) return;
       res.write("data: [DONE]\n\n");
       res.end();
     } catch (streamErr: any) {
+      // A client disconnect surfaces as an abort error from the SDK; that is not a server fault
+      if (controller?.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       console.error("[Server Gemini Stream] Error:", streamErr);
       if (!res.headersSent) {
         sendGeminiError(res, describeGeminiError(streamErr, "Stream error"));
@@ -233,10 +342,14 @@ async function startServer() {
 
   // Feedback routes
   app.post("/api/feedback", (req, res) => {
-    const { rating, comment, timestamp } = req.body;
+    const result = validateFeedback(req.body);
+    if (result.ok === false) {
+      return res.status(400).json({ error: result.error, status: 400 });
+    }
     try {
       const stmt = db.prepare("INSERT INTO feedback (rating, comment, timestamp) VALUES (?, ?, ?)");
-      stmt.run(rating, comment, timestamp);
+      // The stored timestamp is always the server's clock, never the client's
+      stmt.run(result.value.rating, result.value.comment, new Date().toISOString());
       res.json({ status: "ok" });
     } catch (error) {
       console.error("Database error:", error);
@@ -244,7 +357,16 @@ async function startServer() {
     }
   });
 
-  app.get("/api/feedback", (_req, res) => {
+  // Reading feedback requires FEEDBACK_ADMIN_TOKEN (Authorization: Bearer <token>); hidden when unset
+  app.get("/api/feedback", (req, res) => {
+    const auth = checkBearer(req.get("authorization"), process.env.FEEDBACK_ADMIN_TOKEN);
+    if (auth === "disabled") {
+      return res.status(404).json({ error: "API route not found" });
+    }
+    if (auth === "unauthorized") {
+      res.setHeader("WWW-Authenticate", "Bearer");
+      return res.status(401).json({ error: "Unauthorized", status: 401 });
+    }
     try {
       const stmt = db.prepare("SELECT * FROM feedback ORDER BY id DESC");
       const feedback = stmt.all();
@@ -276,8 +398,20 @@ async function startServer() {
     next(err);
   });
 
-  // WebSocket server for Gemini Live API
-  const wss = new WebSocketServer({ server, path: "/live" });
+  // WebSocket server for Gemini Live API (connection attempts are rate limited per IP)
+  const wss = new WebSocketServer({
+    server,
+    path: "/live",
+    verifyClient: (info, done) => {
+      const key = clientIpFrom(info.req.socket.remoteAddress, info.req.headers["x-forwarded-for"], TRUST_PROXY);
+      const result = liveLimiter.check(key);
+      if (!result.allowed) {
+        done(false, 429, "Too Many Requests", { "Retry-After": String(result.retryAfterSeconds) });
+        return;
+      }
+      done(true);
+    },
+  });
   wss.on("connection", async (clientWs) => {
     if (!process.env.GEMINI_API_KEY) {
       clientWs.send(JSON.stringify({ error: "GEMINI_API_KEY not configured on server" }));
