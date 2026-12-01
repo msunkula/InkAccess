@@ -43,7 +43,8 @@ export interface PagePreview {
   height: number;
 }
 
-export type PageStatus = 'ok' | 'error' | 'cancelled';
+/** 'interrupted' = the page was still pending/processing when an autosaved session was last saved. */
+export type PageStatus = 'ok' | 'error' | 'cancelled' | 'interrupted';
 
 export interface PageResult {
   pageNumber: number;

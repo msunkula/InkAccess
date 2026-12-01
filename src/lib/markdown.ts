@@ -556,9 +556,43 @@ export function stripOuterCodeFence(text: string): string {
   return open ? t.slice(open[0].length).trim() : t;
 }
 
-/** Raw model output -> page Markdown: outer code fence removed and `$` math normalized. */
+/** `\\(` `\\)` `\\[` `\\]`: exactly two backslashes (not part of a longer run) before a delimiter. */
+const DOUBLED_DELIM_RE = /(?<!\\)\\\\([()[\]])/g;
+/** A single-backslash math delimiter (not preceded by another backslash). */
+const SINGLE_DELIM_RE = /(?<!\\)\\[()[\]]/;
+
+/**
+ * Some answers arrive with every math delimiter doubled (`\\( x \\)`, `\\[ ... \\]`), e.g.
+ * when the model JSON-escapes its output. Collapse them to single delimiters, but only when
+ * that is unambiguous: no single-backslash delimiter exists anywhere (outside code) and the
+ * doubled openers/closers of each kind balance. `\\[2pt]` line breaks inside real math are
+ * therefore left alone. Code (fenced and inline) is never touched.
+ */
+export function normalizeDoubledMathDelimiters(md: string): string {
+  if (!md || !md.includes('\\\\')) return md;
+  const state: TokenState = { tokens: [] };
+  let text = md.replace(/[\uE000\uE001]/g, '');
+  text = text.replace(FENCE_RE, (raw) => stash(state, { kind: 'escape', raw, char: '' }));
+  text = text.replace(CODE_SPAN_RE, (raw) => stash(state, { kind: 'escape', raw, char: '' }));
+
+  // Hide the doubled ones, then check that no single delimiter remains.
+  const counts: Record<string, number> = { '(': 0, ')': 0, '[': 0, ']': 0 };
+  const withoutDoubled = text.replace(DOUBLED_DELIM_RE, (_m, c: string) => {
+    counts[c] += 1;
+    return '';
+  });
+  const total = counts['('] + counts[')'] + counts['['] + counts[']'];
+  if (total === 0 || SINGLE_DELIM_RE.test(withoutDoubled) ||
+    counts['('] !== counts[')'] || counts['['] !== counts[']']) {
+    return md;
+  }
+  text = text.replace(DOUBLED_DELIM_RE, (_m, c: string) => `\\${c}`);
+  return rawOf(text, state);
+}
+
+/** Raw model output -> page Markdown: outer code fence removed and `$` / doubled math delimiters normalized. */
 export function cleanModelMarkdown(text: string): string {
-  return normalizeMathDelimiters(stripOuterCodeFence(text || ''));
+  return normalizeMathDelimiters(normalizeDoubledMathDelimiters(stripOuterCodeFence(text || '')));
 }
 
 /**

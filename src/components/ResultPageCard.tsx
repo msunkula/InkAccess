@@ -67,15 +67,23 @@ export const ResultPageCard = ({
   startConversion,
   handleApplyChanges
 }: ResultPageCardProps) => {
+  // Cancelled and interrupted pages are not failures: grey card instead of red
+  const isNeutral = res.status === 'cancelled' || res.status === 'interrupted';
+  const statusLabel = res.status === 'cancelled' ? 'Cancelled' : res.status === 'interrupted' ? 'Interrupted' : 'Conversion failed';
+  const defaultMessage = res.status === 'cancelled'
+    ? 'This page was not converted because the run was stopped.'
+    : res.status === 'interrupted'
+      ? 'This page was not finished when the session was saved.'
+      : 'This page could not be converted.';
   if (res.status !== 'ok') return (
-                    // Failed or cancelled page: error card with a per-page retry
+                    // Failed, cancelled or interrupted page: error card with a per-page retry
                     <div
                       key={res.pageNumber}
                       role="group"
-                      aria-label={`Page ${res.pageNumber} ${res.status === 'cancelled' ? 'cancelled' : 'failed'}`}
+                      aria-label={`Page ${res.pageNumber} ${res.status === 'error' ? 'failed' : res.status}`}
                       className={cn(
                         "rounded-[48px] p-12 border flex flex-col md:flex-row gap-8 items-start",
-                        res.status === 'cancelled' ? "bg-white/5 border-white/10" : "bg-red-500/10 border-red-500/20"
+                        isNeutral ? "bg-white/5 border-white/10" : "bg-red-500/10 border-red-500/20"
                       )}
                     >
                       <img
@@ -85,13 +93,13 @@ export const ResultPageCard = ({
                       />
                       <div className="flex-1 space-y-4">
                         <div className="flex items-center gap-3">
-                          <AlertCircle className={cn("w-5 h-5", res.status === 'cancelled' ? "text-stone-400" : "text-red-400")} aria-hidden="true" />
+                          <AlertCircle className={cn("w-5 h-5", isNeutral ? "text-stone-400" : "text-red-400")} aria-hidden="true" />
                           <h3 className="text-xl font-bold">
-                            Page {res.pageNumber}: {res.status === 'cancelled' ? 'Cancelled' : 'Conversion failed'}
+                            Page {res.pageNumber}: {statusLabel}
                           </h3>
                         </div>
-                        <p className={cn("text-sm leading-relaxed", res.status === 'cancelled' ? "text-stone-400" : "text-red-200/90")}>
-                          {res.error || (res.status === 'cancelled' ? 'This page was not converted because the run was stopped.' : 'This page could not be converted.')}
+                        <p className={cn("text-sm leading-relaxed", isNeutral ? "text-stone-400" : "text-red-200/90")}>
+                          {res.error || defaultMessage}
                         </p>
                         <button
                           type="button"

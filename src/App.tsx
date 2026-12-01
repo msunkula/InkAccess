@@ -29,6 +29,7 @@ import {
   Cpu,
   Clock,
   Square,
+  Save,
 } from 'lucide-react';
 import { cn } from './lib/cn.ts';
 import { abortableDelay, generateContentWithRetry, isAbortError, setDefaultModel, type RequestOptions } from './lib/gemini.ts';
@@ -43,6 +44,20 @@ import { autoDetectDiagrams } from './lib/detection.ts';
 import { extractDocTitle, deriveBaseFileName, buildExportHtml } from './lib/export.ts';
 import { convertPage } from './lib/pipeline.ts';
 import type { StylingOptions, ManualSelection, PagePreview, PageResult } from './lib/types.ts';
+import {
+  SessionFormatError,
+  createSessionId,
+  parseProjectJson,
+  projectFileName,
+  restoredStatus,
+  serializeSession,
+  sessionName,
+  toProjectJson,
+  type SessionMeta,
+  type SessionRecord,
+} from './lib/session.ts';
+import { deleteSession, isStorageAvailable, listSessions, loadSession, pruneOldSessions, saveSession } from './lib/storage.ts';
+import { RecentSessions } from './components/RecentSessions';
 import { Skeleton } from './components/Skeleton';
 import { Documentation } from './components/Documentation';
 import { StylingPanel } from './components/StylingPanel';
@@ -132,9 +147,212 @@ export default function App() {
   const runControllerRef = useRef<AbortController | null>(null);
   const resultsRef = useRef<PageResult[]>([]);
 
+  // Autosaved session (IndexedDB) / project files
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const sessionCreatedAtRef = useRef<number | null>(null);
+  const [sessionThumbnail, setSessionThumbnail] = useState<string | null>(null);
+  const [recentSessions, setRecentSessions] = useState<SessionMeta[]>([]);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const storageWarnedRef = useRef(false);
+  const prunedForSessionRef = useRef<string | null>(null);
+  // Another tab announced the same session id (BroadcastChannel)
+  const [otherTabWarning, setOtherTabWarning] = useState(false);
+  const broadcastRef = useRef<BroadcastChannel | null>(null);
+
   useEffect(() => {
     resultsRef.current = results;
   }, [results]);
+
+  const refreshRecentSessions = async () => {
+    if (!isStorageAvailable()) return;
+    try {
+      setRecentSessions(await listSessions());
+    } catch (err) {
+      console.warn('Could not list saved sessions:', err);
+    }
+  };
+
+  // The recent sessions list is read whenever the upload step is shown
+  useEffect(() => {
+    if (step === 'upload') void refreshRecentSessions();
+  }, [step]);
+
+  // A conversion is running (not reading/detecting): unfinished pages are restored as "interrupted"
+  const conversionInProgress = isProcessing && step === 'processing' && processingPhase !== 'reading' && processingPhase !== 'detecting';
+
+  // Debounced autosave. Streaming text is not a dependency, so only finished pages,
+  // selections and settings trigger a save (at most one per 1.5 s of quiet).
+  useEffect(() => {
+    if (!sessionId || previews.length === 0 || !isStorageAvailable()) return;
+    const timer = setTimeout(() => {
+      const record = serializeSession({
+        id: sessionId,
+        createdAt: sessionCreatedAtRef.current ?? undefined,
+        settings: { conversionMode, diagramDetectionMode, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
+        originalFileName,
+        originalFileBase64,
+        thumbnail: sessionThumbnail,
+        previews,
+        manualSelections,
+        results: resultsRef.current,
+        detectionWarnings: detectionWarningsRef.current,
+        inProgress: conversionInProgress,
+      });
+      sessionCreatedAtRef.current = record.createdAt;
+      void saveSession(record).then(async (outcome) => {
+        if ((outcome.failed || outcome.droppedOriginal) && !storageWarnedRef.current) {
+          storageWarnedRef.current = true;
+          setStorageWarning(outcome.failed
+            ? 'Autosave failed: browser storage is unavailable or full. Use "Save Project" to keep a copy of this work.'
+            : 'Browser storage is almost full, so this session was autosaved without the original PDF. Use "Save Project" to keep a complete copy.');
+        }
+        // Keep the 10 most recent sessions; once per session is enough
+        if (!outcome.failed && prunedForSessionRef.current !== record.id) {
+          prunedForSessionRef.current = record.id;
+          try {
+            await pruneOldSessions(undefined, record.id);
+          } catch (err) {
+            console.warn('Could not prune old sessions:', err);
+          }
+        }
+      });
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [
+    sessionId, previews, manualSelections, results, detectionWarnings,
+    conversionMode, diagramDetectionMode, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName,
+    originalFileName, originalFileBase64, sessionThumbnail, conversionInProgress
+  ]);
+
+  // Multi-tab guard: announce the open session; warn (non-blocking) when another tab has the same one
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel('inkaccess');
+    broadcastRef.current = channel;
+    channel.onmessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; sessionId?: string } | null;
+      const current = sessionIdRef.current;
+      if (!data || !current || data.sessionId !== current) return;
+      if (data.type === 'open') {
+        setOtherTabWarning(true);
+        // Let the announcing tab know too (no reply to a reply, so this cannot loop)
+        channel.postMessage({ type: 'here', sessionId: current });
+      } else if (data.type === 'here') {
+        setOtherTabWarning(true);
+      }
+    };
+    return () => {
+      broadcastRef.current = null;
+      channel.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+    setOtherTabWarning(false);
+    if (sessionId) broadcastRef.current?.postMessage({ type: 'open', sessionId });
+  }, [sessionId]);
+
+  /** Put a saved session (autosave or project file) back on screen. */
+  const applySessionRecord = (record: SessionRecord) => {
+    runControllerRef.current?.abort();
+    const s = record.settings;
+    setConversionMode(s.conversionMode);
+    setDiagramDetectionMode(s.diagramDetectionMode);
+    setNoteLayoutFormat(s.noteLayoutFormat);
+    setStylingOptions(s.stylingOptions);
+    setSpeedPreset(s.speedPreset);
+    setSelectedModel(s.selectedModel);
+    setCustomFileName(s.customFileName);
+    setOriginalFileName(record.originalFileName);
+    setOriginalFileBase64(record.originalFileBase64 ?? null);
+    setOriginalFile(null);
+    setPreviews(record.previews);
+    setManualSelections(record.manualSelections);
+    detectionWarningsRef.current = record.detectionWarnings ?? {};
+    setDetectionWarnings(record.detectionWarnings ?? {});
+    const restored = restoredStatus(record.results, record.previews, Boolean(record.inProgress));
+    resultsRef.current = restored;
+    setResults(restored);
+    setStreamingTexts({});
+    setProgress({ current: 0, total: 0 });
+    setIsProcessing(false);
+    setError(null);
+    setSessionThumbnail(record.thumbnail ?? null);
+    sessionCreatedAtRef.current = record.createdAt;
+    setSessionId(record.id);
+    setStep(restored.length > 0 ? 'results' : 'select');
+  };
+
+  const handleOpenSession = async (id: string) => {
+    try {
+      const record = await loadSession(id);
+      if (!record) {
+        setError('That saved session no longer exists.');
+        void refreshRecentSessions();
+        return;
+      }
+      applySessionRecord(record);
+    } catch (err) {
+      console.error('Could not open the saved session:', err);
+      setError(err instanceof SessionFormatError ? err.message : formatErrorMessage(err, 'Could not open the saved session.'));
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    try {
+      await deleteSession(id);
+      if (id === sessionIdRef.current) setSessionId(null);
+    } catch (err) {
+      console.error('Could not delete the saved session:', err);
+      setError(formatErrorMessage(err, 'Could not delete the saved session.'));
+    }
+    void refreshRecentSessions();
+  };
+
+  const handleOpenProjectFile = async (file: File) => {
+    try {
+      const record = parseProjectJson(await file.text());
+      applySessionRecord(record);
+    } catch (err) {
+      console.error('Could not open the project file:', err);
+      setError(err instanceof SessionFormatError
+        ? `${file.name}: ${err.message}`
+        : `${file.name}: ${formatErrorMessage(err, 'Could not read the project file.')}`);
+    }
+  };
+
+  /** "Save Project": download the current session as `<name>.inkaccess.json`. */
+  const handleSaveProject = () => {
+    let id = sessionId;
+    if (!id) {
+      id = createSessionId();
+      sessionCreatedAtRef.current = Date.now();
+      setSessionId(id);
+    }
+    const record = serializeSession({
+      id,
+      createdAt: sessionCreatedAtRef.current ?? undefined,
+      settings: { conversionMode, diagramDetectionMode, noteLayoutFormat, stylingOptions, speedPreset, selectedModel, customFileName },
+      originalFileName,
+      originalFileBase64,
+      thumbnail: sessionThumbnail,
+      previews,
+      manualSelections,
+      results: resultsRef.current,
+      detectionWarnings: detectionWarningsRef.current,
+    });
+    const blob = new Blob([toProjectJson(record)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = projectFileName(sessionName(customFileName, originalFileName));
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   const beginRun = (): AbortController => {
     runControllerRef.current?.abort();
@@ -383,6 +601,13 @@ export default function App() {
     setDetectionWarnings({});
     setOriginalFileName(file.name);
     setOriginalFile(file);
+    setOriginalFileBase64(null);
+    // Old pages must not be autosaved under the new session id
+    setPreviews([]);
+    // Every new upload is a new autosaved session
+    sessionCreatedAtRef.current = Date.now();
+    setSessionThumbnail(null);
+    setSessionId(createSessionId());
 
     // Store original file as base64 for embedding in the final HTML
     const reader = new FileReader();
@@ -426,6 +651,12 @@ export default function App() {
       }
 
       setPreviews(pagePreviews);
+      // Small page-1 preview for the recent sessions list
+      if (pagePreviews[0]) {
+        compressImage(pagePreviews[0].imageBase64, 160, 0.6)
+          .then((thumb) => setSessionThumbnail(thumb))
+          .catch(() => { /* the list falls back to an icon */ });
+      }
 
       if (conversionMode === 'inline-diagrams') {
         if (diagramDetectionMode === 'auto') {
@@ -848,10 +1079,22 @@ export default function App() {
                     setIsProcessing(false);
                     setProgress({ current: 0, total: 0 });
                     setCustomFileName('');
+                    // Start fresh: the finished session stays in Recent Sessions
+                    setSessionId(null);
+                    setSessionThumbnail(null);
                   }}
                   className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-6 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
                 >
                   Regenerate
+                </button>
+                <button
+                  onClick={handleSaveProject}
+                  aria-label="Save project file (.inkaccess.json) to reopen later"
+                  title="Download a .inkaccess.json project file you can reopen later"
+                  className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-white px-6 py-2.5 rounded-full font-bold text-sm transition-all border border-white/10"
+                >
+                  <Save className="w-4 h-4" aria-hidden="true" />
+                  Save Project
                 </button>
                 <button
                   onClick={() => handleDownload(false)}
@@ -873,6 +1116,34 @@ export default function App() {
         </div>
         {/* Top Section: Info & Upload */}
         <div className="w-full max-w-4xl mx-auto space-y-8">
+          {otherTabWarning && (
+            <div role="status" className="flex items-start gap-3 bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-2xl px-5 py-4 text-sm">
+              <AlertTriangle className="w-5 h-5 shrink-0 text-amber-400" aria-hidden="true" />
+              <span className="flex-1">This session is open in another tab; changes may overwrite each other.</span>
+              <button
+                type="button"
+                onClick={() => setOtherTabWarning(false)}
+                className="text-xs font-black text-amber-300 hover:text-white uppercase tracking-widest hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {storageWarning && (
+            <div role="status" className="flex items-start gap-3 bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-2xl px-5 py-4 text-sm">
+              <AlertTriangle className="w-5 h-5 shrink-0 text-amber-400" aria-hidden="true" />
+              <span className="flex-1">{storageWarning}</span>
+              <button
+                type="button"
+                onClick={() => setStorageWarning(null)}
+                className="text-xs font-black text-amber-300 hover:text-white uppercase tracking-widest hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {step === 'upload' && (
             <UploadStep
               conversionMode={conversionMode}
@@ -889,6 +1160,16 @@ export default function App() {
               setSpeedPreset={setSpeedPreset}
               setShowDocumentation={setShowDocumentation}
               processFile={processFile}
+            />
+          )}
+
+          {step === 'upload' && (
+            <RecentSessions
+              sessions={recentSessions}
+              onOpen={(id) => { void handleOpenSession(id); }}
+              onDelete={(id) => { void handleDeleteSession(id); }}
+              onOpenProjectFile={(file) => { void handleOpenProjectFile(file); }}
+              disabled={isProcessing}
             />
           )}
 

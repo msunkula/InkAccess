@@ -12,6 +12,7 @@ import {
   figureMarkers,
   markdownToHtml,
   markdownToPlainText,
+  normalizeDoubledMathDelimiters,
   normalizeMathDelimiters,
   reconcileFigureMarkers,
   restoreMissingFigures,
@@ -207,4 +208,30 @@ test('restoreMissingFigures puts back markers an edit dropped', () => {
 
 test('cleanModelMarkdown strips a wrapping fence and normalizes dollars', () => {
   assert.equal(cleanModelMarkdown('```markdown\nLet $x$ be $$y$$\n```'), 'Let \\(x\\) be \\[y\\]');
+});
+
+test('doubled math delimiters are collapsed when unambiguous', () => {
+  assert.equal(
+    normalizeDoubledMathDelimiters('Let \\\\(x_1\\\\) and \\\\[ \\sum a_n \\\\]'),
+    'Let \\(x_1\\) and \\[ \\sum a_n \\]',
+  );
+  // Through the full cleanup the math is then rendered intact
+  assert.equal(cleanModelMarkdown('Let \\\\(a_n\\\\)'), 'Let \\(a_n\\)');
+  assert.equal(markdownToHtml(cleanModelMarkdown('Let \\\\(a_n\\\\)')), '<p>Let \\(a_n\\)</p>');
+});
+
+test('doubled math delimiters are left alone when ambiguous', () => {
+  // A real line break with spacing inside single-delimited math
+  const lineBreak = '\\[ a \\\\[2pt] b \\]';
+  assert.equal(normalizeDoubledMathDelimiters(lineBreak), lineBreak);
+  // Unbalanced doubled delimiters
+  const unbalanced = 'rows \\\\[3pt] only';
+  assert.equal(normalizeDoubledMathDelimiters(unbalanced), unbalanced);
+  // Four backslashes are a different thing entirely
+  const quad = 'x \\\\\\\\(y\\\\\\\\)';
+  assert.equal(normalizeDoubledMathDelimiters(quad), quad);
+  // Code is never touched
+  const code = '`\\\\(x\\\\)`';
+  assert.equal(normalizeDoubledMathDelimiters(code), code);
+  assert.equal(normalizeDoubledMathDelimiters('plain text'), 'plain text');
 });
